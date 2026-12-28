@@ -1,6 +1,6 @@
 use ishtar::{
-    comprimir, descomprimir, escrever_png, fnv1a64, gerar, gerar_campos, versao_nucleo,
-    CamposEnki, Mecanismo, Pedido, Tipo,
+    comprimir, cor_copa, descomprimir, desenhar_arvores, escrever_png, fnv1a64, gerar,
+    gerar_campos, versao_nucleo, CamposEnki, MarcaArvore, Mecanismo, Pedido, Tipo,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -221,6 +221,78 @@ fn comando_smoke() -> i32 {
         checar(
             "campos Enki com tamanho errado e erro limpo",
             gerar_campos(&curto, false, 0.9, 0.7).is_err(),
+        );
+    }
+
+    // Apresentacao das arvores geradas pelo Enki: marcas sinteticas
+    // sobre uma base, sem nenhuma logica de espalhamento aqui.
+    {
+        let base = gerar(Pedido::novo(Tipo::Classificacao, 7, 128, 128)).unwrap();
+        let marcas = [
+            MarcaArvore { i: 32, j: 32, especie: "PineTree", escala: 1.0 },
+            MarcaArvore { i: 64, j: 64, especie: "BirchTree_Autumn", escala: 1.5 },
+            MarcaArvore { i: 96, j: 96, especie: "EspecieNovaDoEnki", escala: 1.0 },
+        ];
+        let com_arvores = desenhar_arvores(base.clone(), &marcas, false);
+        let mudados = base
+            .rgba
+            .chunks_exact(4)
+            .zip(com_arvores.rgba.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        checar(
+            &format!("arvores do Enki: marcas mudam pixels da base ({mudados} pixels)"),
+            mudados > 0 && com_arvores.rgba.len() == base.rgba.len(),
+        );
+        let centro = |t: &ishtar::Textura, i: usize, j: usize| {
+            let k = (j * 128 + i) * 4;
+            [t.rgba[k], t.rgba[k + 1], t.rgba[k + 2]]
+        };
+        checar(
+            "arvores do Enki: centro do PineTree tem a cor da copa",
+            centro(&com_arvores, 32, 32) == cor_copa("PineTree")
+                && cor_copa("PineTree") == [34, 84, 48],
+        );
+        checar(
+            "arvores do Enki: centro do BirchTree_Autumn tem a cor da copa",
+            centro(&com_arvores, 64, 64) == cor_copa("BirchTree_Autumn")
+                && cor_copa("BirchTree_Autumn") == [196, 128, 44],
+        );
+        let conhecidas: std::collections::HashSet<[u8; 3]> = [
+            "PineTree",
+            "BirchTree",
+            "BirchTree_Autumn",
+            "CommonTree",
+            "PalmTree",
+            "Willow",
+        ]
+        .iter()
+        .map(|nome| cor_copa(nome))
+        .collect();
+        checar(
+            "arvores do Enki: seis especies conhecidas, seis cores",
+            conhecidas.len() == 6,
+        );
+        checar(
+            "arvores do Enki: especie desconhecida cai na cor padrao",
+            centro(&com_arvores, 96, 96) == cor_copa("EspecieNovaDoEnki")
+                && cor_copa("EspecieNovaDoEnki") == [128, 160, 96]
+                && !conhecidas.contains(&cor_copa("EspecieNovaDoEnki")),
+        );
+        let fora = desenhar_arvores(
+            base.clone(),
+            &[
+                MarcaArvore { i: 10_000, j: 10_000, especie: "Willow", escala: 1.0 },
+                MarcaArvore { i: usize::MAX, j: 0, especie: "Willow", escala: f32::NAN },
+                MarcaArvore { i: 0, j: 0, especie: "PalmTree", escala: 2.0 },
+            ],
+            true,
+        );
+        checar(
+            "arvores do Enki: marca fora da textura nao quebra e fundo atenua",
+            fora.rgba.len() == base.rgba.len()
+                && centro(&fora, 0, 0) == cor_copa("PalmTree")
+                && fora.rgba[(120 * 128 + 120) * 4] <= base.rgba[(120 * 128 + 120) * 4],
         );
     }
 

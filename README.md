@@ -3,7 +3,11 @@
 Ferramenta de texturas procedurais e shaders calculados no servidor para o
 Project Enuma Elish. O servidor calcula, o client recebe o buffer pronto.
 Ishtar, deusa do amor e da beleza, cuida da parte bonita do mundo que o
-Enki gera e o Temenanki transmite.
+Enki gera e o Temenanki transmite. Responsabilidade corrigida por Mateus
+em 2026-12-28: o Enki gera o mundo e o espalhamento das arvores, a
+Ishtar so mostra. Textura, iluminacao, agua, ceu e a apresentacao das
+arvores geradas pelo Enki sao da Ishtar. Espalhamento de arvores nao e
+da Ishtar.
 
 Iteracao 2 cientifica, versao 0.2.0. Base auditavel para Mateus completar
 e para a Haruna revisar e mudar. Nao e nivel Haruna e nao promete ser.
@@ -29,8 +33,9 @@ da mesma C ABI, nao verificado: a maquina de medicao nao tem GPU.
 - `fortran/validacao.f90` e `validar.sh`: suite de confirmacao matematica
   rerodavel, mais o smoke do mecanismo.
 - `src/lib.rs`: mecanismo Rust. Fila, cache por chave completa, chamada
-  ao Fortran, pacote de transmissao cru ou comprimido sem perda e
-  adaptador dos campos do Enki.
+  ao Fortran, pacote de transmissao cru ou comprimido sem perda,
+  adaptador dos campos do Enki e apresentacao das arvores que o Enki
+  gerou, sem logica de espalhamento.
 - `src/main.rs`: comandos `gerar` (um pedido com tipo, seed, tamanho,
   tempo e sol, com linhas PROGRESS como o motor do Enki), `tipos` e
   `params` para a interface montar combo e aba Avancado, mais
@@ -76,6 +81,37 @@ e 0 fora, indice `j*n+i`. `CamposEnki` e `gerar_campos` recebem os
 vetores emprestados, sem copiar o `World`, e geram tipo ou tipo
 iluminado no Fortran. Limiares de bioma sao escolha artistica declarada,
 para ajustar contra o `biomes.rs` da Haruna.
+
+## Arvores geradas pelo Enki
+
+O Enki gera o mundo e decide onde cada arvore nasce, com o
+espalhamento, a aptidao e as tolerancias dele. A Ishtar recebe as
+arvores prontas e so apresenta: marcador circular de copa sobre a
+textura base, circulo cheio na cor da especie com borda mais escura,
+raio pela escala da arvore e pelo tamanho da textura, fundo atenuado
+quando pedido. Nenhuma logica de espalhamento, aptidao ou tolerancia
+mora na Ishtar.
+
+Contrato em `src/lib.rs`:
+
+```rust
+pub struct MarcaArvore {
+    pub i: usize,              // celula no mundo, coluna
+    pub j: usize,              // celula no mundo, linha
+    pub especie: &'static str, // nome vindo do catalogo do Enki
+    pub escala: f32,           // tamanho relativo da arvore
+}
+pub fn cor_copa(especie: &str) -> [u8; 3]
+pub fn desenhar_arvores(base: Textura, marcas: &[MarcaArvore], atenuar_fundo: bool) -> Textura
+```
+
+`i` e `j` usam a mesma grade da textura base, indice
+`j * largura + i`, como nos campos do Enki. `cor_copa` e a tabela de
+apresentacao por nome: PineTree, BirchTree, BirchTree_Autumn,
+CommonTree, PalmTree e Willow tem cor propria, especie desconhecida
+cai numa cor padrao e aparece mesmo assim. Marca fora da textura e
+recortada sem erro e escala invalida vale 1. Quem junta mundo,
+textura e arvores no 3D e o EET, em etapa propria.
 
 ## Pacote de transmissao
 
@@ -157,9 +193,12 @@ Saida de `./validar.sh` nesta maquina, tudo passou:
 - Tile do fBm fecha com diferenca 0, tile da agua com 4,62e-15 m.
 - Radiancia do ceu finita e nao negativa, azul maior que verde maior que
   vermelho com sol alto.
-- Smoke com 36 checagens: quatro geradores, determinismo pratico por
+- Smoke com 42 checagens: quatro geradores, determinismo pratico por
   semente, cache, pacote, compressao ida e volta exata nos quatro,
-  campos do Enki sinteticos com resposta conhecida e erros limpos.
+  campos do Enki sinteticos com resposta conhecida, apresentacao das
+  arvores do Enki com marcas sinteticas (pixels mudam, cor por especie
+  conhecida e desconhecida, marca fora da textura nao quebra) e erros
+  limpos.
 - Amostras identicas byte a byte com 1 e 4 threads OpenMP nesta maquina.
 
 ## Desempenho antes e depois
@@ -210,6 +249,10 @@ no servidor com `OMP_NUM_THREADS` variando.
   aberta na maquina de medicao, que nao tem display.
 - Campos do Enki conferidos com grade sintetica de resposta conhecida,
   nao com um `World` real gerado pelo Enki.
+- Apresentacao de arvores conferida com marcas sinteticas no smoke,
+  nao com arvores reais vindas do Enki. O marcador e circulo 2D de
+  copa sobre a textura, nao a arvore 3D: juntar e mostrar no 3D e
+  trabalho do EET.
 
 ## Licenca
 

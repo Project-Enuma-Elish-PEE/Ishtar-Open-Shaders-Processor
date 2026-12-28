@@ -3,7 +3,9 @@
 //! Mecanismo Rust da ferramenta: recebe pedidos, mantem cache por chave,
 //! chama o nucleo Fortran via C ABI e serializa o buffer pronto para
 //! transmitir ao client. O calculo de tipo, ceu, iluminacao e agua vive
-//! em `fortran/ishtar.f90`, por pedido da Haruna.
+//! em `fortran/ishtar.f90`, por pedido da Haruna. O Enki gera o mundo e
+//! o espalhamento das arvores; a Ishtar so mostra, inclusive desenhando
+//! as marcas das arvores que o Enki gerou.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_float, c_int, c_void};
@@ -398,6 +400,94 @@ pub fn gerar_campos(
         rgba,
         tempo_geracao: inicio.elapsed(),
     })
+}
+
+/// Marca de uma arvore ja gerada pelo Enki, pronta para apresentacao.
+/// `i` e `j` sao a celula no mundo, na mesma grade da textura base
+/// (coluna e linha, indice `j * largura + i`). `especie` e o nome vindo
+/// do catalogo do Enki e `escala` e o tamanho relativo da arvore.
+/// A Ishtar nao decide onde a arvore nasce nem se ela pode nascer:
+/// espalhamento, aptidao e tolerancia sao do Enki.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarcaArvore {
+    pub i: usize,
+    pub j: usize,
+    pub especie: &'static str,
+    pub escala: f32,
+}
+
+/// Cor de copa do marcador, tabela de apresentacao por nome de especie
+/// do catalogo do Enki. Especie desconhecida cai numa cor padrao, para
+/// especie nova do Enki aparecer no mapa antes de ganhar cor propria.
+pub fn cor_copa(especie: &str) -> [u8; 3] {
+    match especie {
+        "PineTree" => [34, 84, 48],
+        "BirchTree" => [96, 150, 70],
+        "BirchTree_Autumn" => [196, 128, 44],
+        "CommonTree" => [52, 118, 52],
+        "PalmTree" => [66, 168, 92],
+        "Willow" => [88, 146, 84],
+        _ => [128, 160, 96],
+    }
+}
+
+/// Desenha as arvores geradas pelo Enki sobre uma textura base, como
+/// marcador circular de copa: circulo cheio na cor da especie, borda
+/// mais escura, raio pela escala da arvore e pelo tamanho da textura.
+/// Com `atenuar_fundo`, o fundo escurece antes, para a copa destacar.
+/// Marca fora da textura e recortada sem erro e escala invalida
+/// (nao finita ou nao positiva) vale 1. So apresentacao: nenhuma
+/// logica de espalhamento, aptidao ou tolerancia mora aqui.
+pub fn desenhar_arvores(mut base: Textura, marcas: &[MarcaArvore], atenuar_fundo: bool) -> Textura {
+    let largura = base.pedido.largura as usize;
+    let altura = base.pedido.altura as usize;
+    if largura == 0 || altura == 0 {
+        return base;
+    }
+    if atenuar_fundo {
+        for px in base.rgba.chunks_exact_mut(4) {
+            px[0] = (px[0] as f32 * 0.55) as u8;
+            px[1] = (px[1] as f32 * 0.55) as u8;
+            px[2] = (px[2] as f32 * 0.55) as u8;
+        }
+    }
+    let menor_lado = largura.min(altura) as f32;
+    let raio_base = ((menor_lado / 256.0) * 1.7).max(1.2);
+    for marca in marcas {
+        let escala = if marca.escala.is_finite() && marca.escala > 0.0 {
+            marca.escala
+        } else {
+            1.0
+        };
+        let raio = ((raio_base * escala).ceil() as i64).clamp(1, menor_lado.ceil() as i64);
+        if marca.i >= largura + raio as usize || marca.j >= altura + raio as usize {
+            continue;
+        }
+        let copa = cor_copa(marca.especie);
+        for dj in -raio..=raio {
+            for di in -raio..=raio {
+                if di * di + dj * dj > raio * raio {
+                    continue;
+                }
+                let i = marca.i as i64 + di;
+                let j = marca.j as i64 + dj;
+                if i < 0 || j < 0 || i >= largura as i64 || j >= altura as i64 {
+                    continue;
+                }
+                let k = (j as usize * largura + i as usize) * 4;
+                if k + 3 >= base.rgba.len() {
+                    continue;
+                }
+                let borda = di * di + dj * dj > (raio - 1) * (raio - 1);
+                let fator = if borda { 0.65 } else { 1.0 };
+                base.rgba[k] = (copa[0] as f32 * fator) as u8;
+                base.rgba[k + 1] = (copa[1] as f32 * fator) as u8;
+                base.rgba[k + 2] = (copa[2] as f32 * fator) as u8;
+                base.rgba[k + 3] = 255;
+            }
+        }
+    }
+    base
 }
 
 impl Textura {
