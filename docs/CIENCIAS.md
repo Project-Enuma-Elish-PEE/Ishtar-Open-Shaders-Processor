@@ -227,7 +227,7 @@ vem de diferenca central na grade em m/m, mesmo metodo do
 
 Contrato lido em `Enki-Open-WorldGenerator`, `src/terrain/mod.rs`,
 struct `World`: grade `n` por `n`, `world` e `sea` em metros,
-`height` e `water` em metros, `river`, `temp` e `humid` em 0..1,
+`height` em metros, `river`, `temp` e `humid` em 0..1, sem o campo `water`, que e gabarito de teste fora da Ishtar,
 `mask` 1 dentro e 0 fora, indice `j*n+i`, celula `world/(n-1)`.
 `gerar_campos` no Rust e `ishtar_gerar_campos` na C ABI recebem os
 cinco campos `f32` e a mascara emprestados, sem copiar o `World`, e

@@ -1,6 +1,7 @@
 use ishtar::{
     comprimir, cor_copa, descomprimir, desenhar_arvores, escrever_png, fnv1a64, gerar,
-    gerar_campos, versao_nucleo, CamposEnki, GeneroNuvem, MarcaArvore, Mecanismo, Pedido, Tipo,
+    gerar_campos, mapa_normal_agua, superficie_agua, versao_nucleo, CamposEnki, GeneroNuvem,
+    MarcaArvore, Mecanismo, Pedido, Tipo,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -182,7 +183,6 @@ fn comando_smoke() -> i32 {
         let n = 64usize;
         let nn = n * n;
         let mut height = vec![100.0f32; nn];
-        let mut water = vec![100.0f32; nn];
         let river = vec![0.0f32; nn];
         let temp = vec![0.6f32; nn];
         let humid = vec![0.6f32; nn];
@@ -191,7 +191,6 @@ fn comando_smoke() -> i32 {
         for j in 0..n {
             for i in 0..n / 2 {
                 height[j * n + i] = -50.0;
-                water[j * n + i] = 0.0;
             }
         }
         mask[0] = 0;
@@ -200,7 +199,6 @@ fn comando_smoke() -> i32 {
             mundo_m: 28960.0,
             mar_m: 0.0,
             height: &height,
-            water: &water,
             river: &river,
             temp: &temp,
             humid: &humid,
@@ -223,13 +221,27 @@ fn comando_smoke() -> i32 {
             ti.rgba != t.rgba,
         );
         let mut curto = CamposEnki { ..CamposEnki {
-            n, mundo_m: 1.0, mar_m: 0.0, height: &height, water: &water,
+            n, mundo_m: 1.0, mar_m: 0.0, height: &height,
             river: &river, temp: &temp, humid: &humid, mask: &mask,
         } };
         curto.height = &height[..10];
         checar(
             "campos Enki com tamanho errado e erro limpo",
             gerar_campos(&curto, false, 0.9, 0.7).is_err(),
+        );
+        // Superficie da Ishtar sem campo water: metade submersa tem
+        // agua no nivel do mar, terra plana fica seca.
+        let sup = superficie_agua(&campos).unwrap();
+        checar(
+            "superficie Ishtar: metade submersa com agua, terra seca sem",
+            sup.profundidade[32 * n + 8] > 49.0
+                && (sup.nivel[32 * n + 8]).abs() < 0.01
+                && sup.profundidade[32 * n + 56] == 0.0,
+        );
+        let normal = mapa_normal_agua(7, 128, 128, 1.0).unwrap();
+        checar(
+            "mapa de normais da agua: normal para cima dominante",
+            normal.rgba.chunks_exact(4).all(|p| p[1] > 200 && p[3] == 255),
         );
     }
 

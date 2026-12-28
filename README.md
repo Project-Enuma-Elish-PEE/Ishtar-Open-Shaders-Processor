@@ -9,7 +9,7 @@ Ishtar so mostra. Textura, iluminacao, agua, ceu e a apresentacao das
 arvores geradas pelo Enki sao da Ishtar. Espalhamento de arvores nao e
 da Ishtar.
 
-Iteracao 3 cientifica, versao 0.3.0, ceu fisico completo com ozonio e nuvem volumetrica dos 10 generos, calculos trazidos por Mateus de especialistas consultados por ele, sem identificacao. Base auditavel para Mateus completar
+Iteracao 3 cientifica, versao 0.4.0, agua inteira da Ishtar sem o campo `water` do Enki, ceu fisico completo com ozonio e nuvem volumetrica dos 10 generos, calculos trazidos por Mateus de especialistas consultados por ele, sem identificacao. Base auditavel para Mateus completar
 e para a Haruna revisar e mudar. Nao e nivel Haruna e nao promete ser.
 Formulas, fontes, aproximacoes e escolhas artisticas em
 [docs/CIENCIAS.md](docs/CIENCIAS.md).
@@ -30,8 +30,10 @@ da mesma C ABI, nao verificado: a maquina de medicao nao tem GPU.
   Processamento de tipo, ceu, iluminacao e agua, com gradiente analitico
   de ruido, fBm, altura e ondas. C ABI com `bind(C)`: `ishtar_versao()`
   igual a 3, `ishtar_gerar_nuvem(...)` com genero de nuvem,
-  `ishtar_gerar(...)` de compatibilidade com cumulus e
-  `ishtar_gerar_campos(...)`, saida RGBA8.
+  `ishtar_gerar(...)` de compatibilidade com cumulus,
+  `ishtar_gerar_campos(...)` sem o campo `water`,
+  `ishtar_superficie_agua(...)` com nivel e profundidade da regra
+  dela e `ishtar_gerar_normal_agua(...)`, saida RGBA8.
 - `fortran/validacao.f90` e `validar.sh`: suite de confirmacao matematica
   rerodavel, mais o smoke do mecanismo.
 - `src/lib.rs`: mecanismo Rust. Fila, cache por chave completa, chamada
@@ -71,8 +73,8 @@ da mesma C ABI, nao verificado: a maquina de medicao nao tem GPU.
   especialistas consultados por ele, formulas e tabela em
   docs/CIENCIAS.md.
 - `agua`: 20 ondas de gravidade com dispersao `omega^2 = g k tanh(k h)`,
-  gradiente analitico, Fresnel de Schlick com `n = 1,333` e especular
-  GGX.
+  gradiente analitico, Fresnel de Schlick com `n = 1,333`, especular
+  GGX e mapa de normais do mesmo gradiente, para a superficie 3D.
 - `iluminacao`: cor do tipo com BRDF difusa de Lambert `albedo/pi`,
   energia conferida por integral na validacao.
 
@@ -83,11 +85,25 @@ fechamento medido na validacao. O ceu e panorama.
 
 Contrato lido em `Enki-Open-WorldGenerator`, `src/terrain/mod.rs`,
 struct `World`: grade `n` por `n`, `world` e `sea` em metros, `height`
-e `water` em metros, `river`, `temp` e `humid` em 0..1, `mask` 1 dentro
-e 0 fora, indice `j*n+i`. `CamposEnki` e `gerar_campos` recebem os
-vetores emprestados, sem copiar o `World`, e geram tipo ou tipo
-iluminado no Fortran. Limiares de bioma sao escolha artistica declarada,
-para ajustar contra o `biomes.rs` da Haruna.
+em metros, `river`, `temp` e `humid` em 0..1, `mask` 1 dentro e 0
+fora, indice `j*n+i`. `CamposEnki` e `gerar_campos` recebem os vetores
+emprestados, sem copiar o `World`, e geram tipo ou tipo iluminado no
+Fortran. Limiares de bioma sao escolha artistica declarada, para
+ajustar contra o `biomes.rs` da Haruna.
+
+O campo `water` do Enki nao entra na Ishtar, correcao de Mateus em
+2026-12-28: agua apresentada e so dela, e `water` e apenas gabarito
+de teste de quem chama. A regra da superficie, em
+`superficie_agua` no Fortran a partir de `height`, `river`, `mask`,
+mundo e mar: mar onde `height` abaixo do mar; lago em depressao
+fechada achada por priority-flood sobre `height`, componente com
+area entre 18000 m2 e 2,2 km2 na planicie ou 3,5 km2 acima de 120 m
+e profundidade maxima de 70 m, sem sorteio; rio onde `river` passa
+de 0,04, nivel `height + 0,5 + 2 river`, profundidade artistica
+declarada. No mundo real seed 7 grade 768 do Enki, a superficie dela
+tem 52329 celulas e a concordancia contra o gabarito `water` e
+precisao 0,927, revocacao 0,964, acuracia 0,987 e IoU 0,896, medido
+no EET. A diferenca e esperada: ela nao copia a hidrologia dele.
 
 ## Arvores geradas pelo Enki
 

@@ -28,11 +28,11 @@
 !   artistica declarada, nao constante fisica.
 module ishtar_nucleo
   use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_float, c_double, &
-       c_ptr, c_f_pointer
+       c_ptr, c_f_pointer, c_loc
   use, intrinsic :: iso_fortran_env, only: real64
   implicit none
   private
-  public :: gerar, gerar_campos
+  public :: gerar, gerar_campos, superficie_agua, gerar_normal_agua
   public :: fase_rayleigh, fase_mie, massa_de_ar, dispersao_omega
   public :: fresnel_schlick, f0_agua, ruido_grad, fbm_grad, altura_grad
   public :: agua_campo, ceu_radiancia, brdf_lambert
@@ -931,6 +931,8 @@ contains
     zenite = [0.0_dp, 1.0_dp, 0.0_dp]
     call radiancia_ceu(zenite, sol, 0, semente, t_s, 32, 1, rad_zenite)
     ceu_ref = [tom(rad_zenite(1)), tom(rad_zenite(2)), tom(rad_zenite(3))]
+    call preparar_ondas(semente, comp_m, comp_n, comp_amp, comp_fase, &
+                        comp_omega, comp_kx, comp_ky)
     !$omp parallel do schedule(static) collapse(2) &
     !$omp& private(x, y, u, v, r, g, b, i) &
     !$omp& if(int(largura, c_int64_t) * int(altura_px, c_int64_t) > 16384_c_int64_t)
@@ -1070,24 +1072,252 @@ contains
     r = r * escala; g = g * escala; b = b * escala
   end subroutine pixel_iluminacao
 
+  ! Superficie de agua da Ishtar a partir dos campos que ela pode usar:
+  ! height, river, mask, mundo e mar. O campo water do Enki nao entra
+  ! aqui, ele e so gabarito de teste do lado de quem chama. Regra:
+  ! mar onde height abaixo do mar; lago em depressao fechada achada por
+  ! priority-flood sobre height, componente com area entre 18000 m2 e
+  ! 2,2 km2 na planicie ou 3,5 km2 acima de 120 m e profundidade maxima
+  ! de 70 m; rio onde river passa de 0,04, nivel artisticamente
+  ! height + 0,5 + 2 river. Saida: nivel em metros por celula, igual a
+  ! height onde seco, e profundidade maior que zero onde ha agua.
+  subroutine superficie_agua(n, mundo_m, mar_m, height, river, mask, &
+                             nivel, profundidade, status)
+    integer(c_int), intent(in) :: n
+    real(c_double), intent(in) :: mundo_m, mar_m
+    type(c_ptr), intent(in) :: height, river, mask, nivel, profundidade
+    integer(c_int), intent(out) :: status
+    real(c_float), pointer :: fh(:), fr(:), fniv(:), fprof(:)
+    integer(1), pointer :: fm(:)
+    real(dp), allocatable :: filled(:), heap_lev(:)
+    integer, allocatable :: heap_idx(:), pilha(:), comp(:)
+    logical, allocatable :: seen(:)
+    integer :: nn, i, j, k, x, heap_n, pilha_n, comp_n, viz
+    integer :: ii, jj
+    real(dp) :: celula, lev, bed, area, max_area
+    status = 0_c_int
+    if (n <= 1) then
+      status = 1_c_int; return
+    end if
+    nn = n * n
+    call c_f_pointer(height, fh, [int(nn, c_int64_t)])
+    call c_f_pointer(river, fr, [int(nn, c_int64_t)])
+    call c_f_pointer(mask, fm, [int(nn, c_int64_t)])
+    call c_f_pointer(nivel, fniv, [int(nn, c_int64_t)])
+    call c_f_pointer(profundidade, fprof, [int(nn, c_int64_t)])
+    celula = mundo_m / real(n - 1, dp)
+    allocate(filled(nn), heap_lev(nn), heap_idx(nn), pilha(nn), comp(nn), seen(nn))
+    filled = huge(1.0_dp)
+    seen = .false.
+    heap_n = 0
+    do j = 0, n - 1
+      do i = 0, n - 1
+        k = j * n + i + 1
+        fniv(k) = fh(k)
+        fprof(k) = 0.0_c_float
+        if (fm(k) == 0_1) cycle
+        if (i == 0 .or. j == 0 .or. i == n - 1 .or. j == n - 1 .or. &
+            fm(k - 1) == 0_1 .or. fm(k + 1) == 0_1 .or. &
+            fm(k - n) == 0_1 .or. fm(k + n) == 0_1) then
+          lev = max(real(fh(k), dp), mar_m)
+          if (lev < filled(k)) then
+            filled(k) = lev
+            call heap_empurrar(heap_idx, heap_lev, heap_n, k, lev)
+          end if
+        end if
+      end do
+    end do
+    do while (heap_n > 0)
+      call heap_tirar(heap_idx, heap_lev, heap_n, k, lev)
+      if (lev /= filled(k)) cycle
+      i = mod(k - 1, n); j = (k - 1) / n
+      do viz = 1, 4
+        ii = i; jj = j
+        if (viz == 1) ii = i - 1
+        if (viz == 2) ii = i + 1
+        if (viz == 3) jj = j - 1
+        if (viz == 4) jj = j + 1
+        if (ii < 0 .or. ii >= n .or. jj < 0 .or. jj >= n) cycle
+        x = jj * n + ii + 1
+        if (fm(x) == 0_1) cycle
+        if (filled(x) < huge(1.0_dp) / 2.0_dp) cycle
+        lev = max(real(fh(x), dp), filled(k))
+        filled(x) = lev
+        call heap_empurrar(heap_idx, heap_lev, heap_n, x, lev)
+      end do
+    end do
+    ! Mar da Ishtar.
+    do k = 1, nn
+      if (fm(k) /= 0_1 .and. real(fh(k), dp) < mar_m) fniv(k) = real(mar_m, c_float)
+    end do
+    ! Lagos: componentes de depressao fechada com criterio de area e
+    ! profundidade. Sem sorteio: a Ishtar mantem todo componente que
+    ! passa no criterio declarado.
+    do k = 1, nn
+      if (seen(k)) cycle
+      if (fm(k) == 0_1) cycle
+      if (.not. (filled(k) > mar_m + 0.05_dp .and. &
+                 filled(k) > real(fh(k), dp) + 0.5_dp)) cycle
+      lev = filled(k)
+      pilha_n = 1; comp_n = 0
+      pilha(1) = k; seen(k) = .true.
+      bed = real(fh(k), dp)
+      do while (pilha_n > 0)
+        x = pilha(pilha_n); pilha_n = pilha_n - 1
+        comp_n = comp_n + 1; comp(comp_n) = x
+        bed = min(bed, real(fh(x), dp))
+        i = mod(x - 1, n); j = (x - 1) / n
+        do viz = 1, 4
+          ii = i; jj = j
+          if (viz == 1) ii = i - 1
+          if (viz == 2) ii = i + 1
+          if (viz == 3) jj = j - 1
+          if (viz == 4) jj = j + 1
+          if (ii < 0 .or. ii >= n .or. jj < 0 .or. jj >= n) cycle
+          x = jj * n + ii + 1
+          if (seen(x) .or. fm(x) == 0_1) cycle
+          if (.not. (filled(x) > mar_m + 0.05_dp .and. &
+                     filled(x) > real(fh(x), dp) + 0.5_dp)) cycle
+          if (abs(filled(x) - lev) > 6.0_dp) cycle
+          seen(x) = .true.
+          pilha_n = pilha_n + 1; pilha(pilha_n) = x
+        end do
+      end do
+      area = real(comp_n, dp) * celula * celula
+      if (lev >= 120.0_dp) then
+        max_area = 3500000.0_dp
+      else
+        max_area = 2200000.0_dp
+      end if
+      if (area >= 18000.0_dp .and. area <= max_area .and. &
+          lev - bed <= 70.0_dp) then
+        do i = 1, comp_n
+          fniv(comp(i)) = max(fniv(comp(i)), real(lev, c_float))
+        end do
+      end if
+    end do
+    ! Rio: o campo river do Enki diz onde o canal foi gerado, a Ishtar
+    ! apresenta a agua no canal com profundidade artistica declarada.
+    do k = 1, nn
+      if (fm(k) /= 0_1 .and. real(fr(k), dp) > 0.04_dp) then
+        lev = real(fh(k), dp) + 0.5_dp + 2.0_dp * real(fr(k), dp)
+        fniv(k) = max(fniv(k), real(lev, c_float))
+      end if
+      fprof(k) = max(0.0_c_float, fniv(k) - fh(k))
+      if (fm(k) == 0_1) fprof(k) = 0.0_c_float
+    end do
+    deallocate(filled, heap_lev, heap_idx, pilha, comp, seen)
+  end subroutine superficie_agua
+
+  subroutine heap_empurrar(heap_idx, heap_lev, heap_n, idx, lev)
+    integer, intent(inout) :: heap_idx(:), heap_n
+    real(dp), intent(inout) :: heap_lev(:)
+    integer, intent(in) :: idx
+    real(dp), intent(in) :: lev
+    integer :: pos, pai, tmp_i
+    real(dp) :: tmp_l
+    heap_n = heap_n + 1
+    heap_idx(heap_n) = idx; heap_lev(heap_n) = lev
+    pos = heap_n
+    do while (pos > 1)
+      pai = pos / 2
+      if (heap_lev(pai) <= heap_lev(pos)) exit
+      tmp_i = heap_idx(pai); heap_idx(pai) = heap_idx(pos); heap_idx(pos) = tmp_i
+      tmp_l = heap_lev(pai); heap_lev(pai) = heap_lev(pos); heap_lev(pos) = tmp_l
+      pos = pai
+    end do
+  end subroutine heap_empurrar
+
+  subroutine heap_tirar(heap_idx, heap_lev, heap_n, idx, lev)
+    integer, intent(inout) :: heap_idx(:), heap_n
+    real(dp), intent(inout) :: heap_lev(:)
+    integer, intent(out) :: idx
+    real(dp), intent(out) :: lev
+    integer :: pos, filho, tmp_i
+    real(dp) :: tmp_l
+    idx = heap_idx(1); lev = heap_lev(1)
+    heap_idx(1) = heap_idx(heap_n); heap_lev(1) = heap_lev(heap_n)
+    heap_n = heap_n - 1
+    pos = 1
+    do while (2 * pos <= heap_n)
+      filho = 2 * pos
+      if (filho < heap_n .and. heap_lev(filho + 1) < heap_lev(filho)) filho = filho + 1
+      if (heap_lev(pos) <= heap_lev(filho)) exit
+      tmp_i = heap_idx(pos); heap_idx(pos) = heap_idx(filho); heap_idx(filho) = tmp_i
+      tmp_l = heap_lev(pos); heap_lev(pos) = heap_lev(filho); heap_lev(filho) = tmp_l
+      pos = filho
+    end do
+  end subroutine heap_tirar
+
+  ! Mapa de normais da agua da Ishtar, RGBA8 com normal codificada em
+  ! RGB, do gradiente analitico do campo de ondas com dispersao.
+  subroutine gerar_normal_agua(semente, largura, altura_px, tempo, saida, status)
+    integer(c_int64_t), intent(in) :: semente
+    integer(c_int), intent(in) :: largura, altura_px
+    real(c_float), intent(in) :: tempo
+    type(c_ptr), intent(in) :: saida
+    integer(c_int), intent(out) :: status
+    integer(1), pointer :: px(:)
+    integer :: x, y, i
+    real(dp) :: u, v, h_m, dhdx, dhdy, inv, nx, ny, nz
+    real(dp) :: detalhe, d1, d2
+    integer :: comp_m(N_ONDAS), comp_n(N_ONDAS)
+    real(dp) :: comp_amp(N_ONDAS), comp_fase(N_ONDAS)
+    real(dp) :: comp_omega(N_ONDAS), comp_kx(N_ONDAS), comp_ky(N_ONDAS)
+    status = 0_c_int
+    if (largura <= 0 .or. altura_px <= 0) then
+      status = 1_c_int; return
+    end if
+    call preparar_ondas(semente, comp_m, comp_n, comp_amp, comp_fase, &
+                        comp_omega, comp_kx, comp_ky)
+    call c_f_pointer(saida, px, [int(largura, c_int64_t) * int(altura_px, c_int64_t) * 4_c_int64_t])
+    !$omp parallel do schedule(static) collapse(2) &
+    !$omp& private(x, y, u, v, h_m, dhdx, dhdy, inv, nx, ny, nz, detalhe, d1, d2, i) &
+    !$omp& if(int(largura, c_int64_t) * int(altura_px, c_int64_t) > 16384_c_int64_t)
+    do y = 0, altura_px - 1
+      do x = 0, largura - 1
+        u = real(x, dp) / real(largura, dp)
+        v = real(y, dp) / real(altura_px, dp)
+        call agua_campo_comp(u, v, real(tempo, dp), comp_m, comp_n, &
+                             comp_amp, comp_fase, comp_omega, comp_kx, &
+                             comp_ky, h_m, dhdx, dhdy)
+        call fbm_grad(u + real(tempo, dp) * 0.02_dp, v, 24_c_int64_t, &
+                      semente, 53_c_int64_t, 4, detalhe, d1, d2)
+        dhdx = dhdx + d1 * 0.012_dp / 64.0_dp
+        dhdy = dhdy + d2 * 0.012_dp / 64.0_dp
+        inv = 1.0_dp / sqrt(dhdx * dhdx + dhdy * dhdy + 1.0_dp)
+        nx = -dhdx * inv; ny = inv; nz = -dhdy * inv
+        i = (y * largura + x) * 4
+        px(i + 1) = int((nx * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
+        px(i + 2) = int((ny * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
+        px(i + 3) = int((nz * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
+        px(i + 4) = int(-1, 1)
+      end do
+    end do
+    !$omp end parallel do
+  end subroutine gerar_normal_agua
+
   ! Classificacao e iluminacao a partir dos campos reais do Enki.
   ! Contrato lido em Enki-Open-WorldGenerator, src/terrain/mod.rs:
   ! World { n, world (m), sea (m), height Vec<f32> (m),
-  ! water Vec<f32> (nivel da superficie de agua, m),
   ! river Vec<f32> (0..1), temp Vec<f32> (0..1), humid Vec<f32> (0..1),
   ! color, mask Vec<u8> }. Indice j*n+i, celula world/(n-1).
+  ! O campo water do Enki nao entra: agua apresentada e so da Ishtar,
+  ! pela regra de superficie_agua, e water e gabarito de teste fora.
   ! Aqui os campos entram como f32 por ponteiro, sem copiar o World.
   ! Inclinação por diferenca central na grade, em m/m, mesmo metodo do
   ! World::grad do Enki. Limiares de bioma: escolha artistica declarada,
   ! para a Haruna ajustar contra o biomes.rs dela.
-  subroutine gerar_campos(n, mundo_m, mar_m, height, water, river, temp, humid, &
+  subroutine gerar_campos(n, mundo_m, mar_m, height, river, temp, humid, &
                           mask, iluminar, sol_elev, sol_azim, saida, status)
     integer(c_int), intent(in) :: n, iluminar
     real(c_double), intent(in) :: mundo_m, mar_m
     real(c_float), intent(in) :: sol_elev, sol_azim
-    type(c_ptr), intent(in) :: height, water, river, temp, humid, mask, saida
+    type(c_ptr), intent(in) :: height, river, temp, humid, mask, saida
     integer(c_int), intent(out) :: status
-    real(c_float), pointer :: fh(:), fw(:), fr(:), ft(:), fu(:)
+    real(c_float), pointer :: fh(:), fr(:), ft(:), fu(:)
+    real(c_float), allocatable, target :: nivel(:), prof(:)
+    integer(c_int) :: status_sup
     integer(1), pointer :: fm(:), px(:)
     integer :: i, j, i0, i1, j0, j1, idx
     real(dp) :: celula, h, agua_nivel, rio, temperatura, umidade
@@ -1099,13 +1329,19 @@ contains
       status = 1_c_int; return
     end if
     call c_f_pointer(height, fh, [int(n, c_int64_t) * int(n, c_int64_t)])
-    call c_f_pointer(water, fw, [int(n, c_int64_t) * int(n, c_int64_t)])
     call c_f_pointer(river, fr, [int(n, c_int64_t) * int(n, c_int64_t)])
     call c_f_pointer(temp, ft, [int(n, c_int64_t) * int(n, c_int64_t)])
     call c_f_pointer(humid, fu, [int(n, c_int64_t) * int(n, c_int64_t)])
     tem_mask = .true.
     call c_f_pointer(mask, fm, [int(n, c_int64_t) * int(n, c_int64_t)])
     call c_f_pointer(saida, px, [int(n, c_int64_t) * int(n, c_int64_t) * 4_c_int64_t])
+    allocate(nivel(int(n, c_int64_t) * int(n, c_int64_t)), &
+             prof(int(n, c_int64_t) * int(n, c_int64_t)))
+    call superficie_agua(n, mundo_m, mar_m, height, river, mask, &
+                         c_loc(nivel), c_loc(prof), status_sup)
+    if (status_sup /= 0_c_int) then
+      status = status_sup; return
+    end if
     celula = mundo_m / real(n - 1, dp)
     lx = cos(real(sol_elev, dp)) * cos(real(sol_azim, dp))
     ly = cos(real(sol_elev, dp)) * sin(real(sol_azim, dp))
@@ -1122,7 +1358,7 @@ contains
           r = 0.05_dp; g = 0.05_dp; b = 0.08_dp
         else
           h = real(fh(idx), dp)
-          agua_nivel = real(fw(idx), dp)
+          agua_nivel = real(nivel(idx), dp)
           rio = limitar(real(fr(idx), dp))
           temperatura = limitar(real(ft(idx), dp))
           umidade = limitar(real(fu(idx), dp))
@@ -1221,9 +1457,9 @@ function ishtar_gerar(tipo, semente, largura, altura_px, tempo, sol_elev, sol_az
              sol_azim, 9_c_int, saida, status)
 end function ishtar_gerar
 
-! Campos do Enki: n, mundo e mar em metros, cinco campos f32 n*n e
-! mask u8 n*n, todos linha a linha j*n+i. iluminar 0 ou 1.
-function ishtar_gerar_campos(n, mundo_m, mar_m, height, water, river, temp, humid, &
+! Campos do Enki sem o campo water: n, mundo e mar em metros, quatro
+! campos f32 n*n e mask u8 n*n, linha a linha j*n+i. iluminar 0 ou 1.
+function ishtar_gerar_campos(n, mundo_m, mar_m, height, river, temp, humid, &
                              mask, iluminar, sol_elev, sol_azim, saida) &
     bind(C, name="ishtar_gerar_campos") result(status)
   use, intrinsic :: iso_c_binding, only: c_int, c_float, c_double, c_ptr
@@ -1231,8 +1467,35 @@ function ishtar_gerar_campos(n, mundo_m, mar_m, height, water, river, temp, humi
   integer(c_int), value :: n, iluminar
   real(c_double), value :: mundo_m, mar_m
   real(c_float), value :: sol_elev, sol_azim
-  type(c_ptr), value :: height, water, river, temp, humid, mask, saida
+  type(c_ptr), value :: height, river, temp, humid, mask, saida
   integer(c_int) :: status
-  call gerar_campos(n, mundo_m, mar_m, height, water, river, temp, humid, &
+  call gerar_campos(n, mundo_m, mar_m, height, river, temp, humid, &
                     mask, iluminar, sol_elev, sol_azim, saida, status)
 end function ishtar_gerar_campos
+
+! Superficie de agua da Ishtar: nivel e profundidade f32 n*n, sem
+! receber o campo water do Enki.
+function ishtar_superficie_agua(n, mundo_m, mar_m, height, river, mask, &
+                                nivel, profundidade) &
+    bind(C, name="ishtar_superficie_agua") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr
+  use ishtar_nucleo, only: superficie_agua
+  integer(c_int), value :: n
+  real(c_double), value :: mundo_m, mar_m
+  type(c_ptr), value :: height, river, mask, nivel, profundidade
+  integer(c_int) :: status
+  call superficie_agua(n, mundo_m, mar_m, height, river, mask, &
+                       nivel, profundidade, status)
+end function ishtar_superficie_agua
+
+function ishtar_gerar_normal_agua(semente, largura, altura_px, tempo, saida) &
+    bind(C, name="ishtar_gerar_normal_agua") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_float, c_ptr
+  use ishtar_nucleo, only: gerar_normal_agua
+  integer(c_int64_t), value :: semente
+  integer(c_int), value :: largura, altura_px
+  real(c_float), value :: tempo
+  type(c_ptr), value :: saida
+  integer(c_int) :: status
+  call gerar_normal_agua(semente, largura, altura_px, tempo, saida, status)
+end function ishtar_gerar_normal_agua

@@ -378,18 +378,18 @@ fn adler32(dados: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// Campos do mundo do Enki, no contrato lido em
-/// Enki-Open-WorldGenerator `src/terrain/mod.rs`, struct `World`:
-/// grade `n` por `n`, `world` e `sea` em metros, `height` e `water`
-/// em metros, `river`, `temp` e `humid` em 0..1, `mask` 1 dentro da
-/// forma e 0 fora. Indice `j * n + i`. Os campos entram emprestados,
-/// sem copiar o `World`.
+/// Campos do mundo do Enki que a Ishtar pode usar, no contrato lido
+/// em Enki-Open-WorldGenerator `src/terrain/mod.rs`, struct `World`:
+/// grade `n` por `n`, `world` e `sea` em metros, `height` em metros,
+/// `river`, `temp` e `humid` em 0..1, `mask` 1 dentro da forma e 0
+/// fora. Indice `j * n + i`. O campo `water` do Enki nao entra aqui:
+/// agua apresentada e so da Ishtar, e `water` e gabarito de teste de
+/// quem chama. Os campos entram emprestados, sem copiar o `World`.
 pub struct CamposEnki<'a> {
     pub n: usize,
     pub mundo_m: f64,
     pub mar_m: f64,
     pub height: &'a [f32],
-    pub water: &'a [f32],
     pub river: &'a [f32],
     pub temp: &'a [f32],
     pub humid: &'a [f32],
@@ -402,7 +402,6 @@ extern "C" {
         mundo_m: f64,
         mar_m: f64,
         height: *const c_void,
-        water: *const c_void,
         river: *const c_void,
         temp: *const c_void,
         humid: *const c_void,
@@ -414,22 +413,47 @@ extern "C" {
     ) -> c_int;
 }
 
-/// Gera textura de tipo, ou tipo iluminado, direto dos campos do Enki.
-/// O calculo continua no Fortran. Limiares de bioma sao escolha
-/// artistica declarada no nucleo, para ajustar contra o `biomes.rs`.
-pub fn gerar_campos(
-    campos: &CamposEnki,
-    iluminar: bool,
-    sol_elev: f32,
-    sol_azim: f32,
-) -> Result<Textura, String> {
+/// Superficie de agua decidida pela Ishtar, celula a celula na grade
+/// do mundo: `nivel` em metros, igual a `height` onde seco, e
+/// `profundidade` maior que zero onde ha agua da Ishtar.
+pub struct SuperficieAgua {
+    pub nivel: Vec<f32>,
+    pub profundidade: Vec<f32>,
+}
+
+impl SuperficieAgua {
+    pub fn celulas_com_agua(&self) -> usize {
+        self.profundidade.iter().filter(|&&d| d > 0.05).count()
+    }
+}
+
+extern "C" {
+    fn ishtar_superficie_agua(
+        n: c_int,
+        mundo_m: f64,
+        mar_m: f64,
+        height: *const c_void,
+        river: *const c_void,
+        mask: *const c_void,
+        nivel: *mut c_void,
+        profundidade: *mut c_void,
+    ) -> c_int;
+    fn ishtar_gerar_normal_agua(
+        semente: i64,
+        largura: c_int,
+        altura_px: c_int,
+        tempo: c_float,
+        saida: *mut c_void,
+    ) -> c_int;
+}
+
+fn conferir_campos(campos: &CamposEnki) -> Result<usize, String> {
     let nn = campos.n.checked_mul(campos.n).ok_or("grade grande demais")?;
     if campos.n <= 1 {
         return Err("grade precisa de pelo menos 2 por 2".to_string());
     }
     for (nome, len) in [
         ("height", campos.height.len()),
-        ("water", campos.water.len()),
         ("river", campos.river.len()),
         ("temp", campos.temp.len()),
         ("humid", campos.humid.len()),
@@ -439,6 +463,92 @@ pub fn gerar_campos(
             return Err(format!("campo {nome} tem {len} celulas, esperado {nn}"));
         }
     }
+    Ok(nn)
+}
+
+/// Regra da agua da Ishtar, calculada no Fortran a partir de
+/// `height`, `river`, `mask`, mundo e mar, sem o campo `water` do
+/// Enki: mar onde `height` abaixo do mar, lago em depressao fechada
+/// por priority-flood com componente de area entre 18000 m2 e
+/// 2,2 km2 na planicie ou 3,5 km2 acima de 120 m e profundidade
+/// maxima de 70 m, rio onde `river` passa de 0,04 com nivel
+/// `height + 0,5 + 2 river`. Quem chama pode conferir a concordancia
+/// contra o `water` do `.bin` como teste, nunca como entrada.
+pub fn superficie_agua(campos: &CamposEnki) -> Result<SuperficieAgua, String> {
+    let nn = conferir_campos(campos)?;
+    let mut nivel = vec![0f32; nn];
+    let mut profundidade = vec![0f32; nn];
+    let status = unsafe {
+        ishtar_superficie_agua(
+            campos.n as c_int,
+            campos.mundo_m,
+            campos.mar_m,
+            campos.height.as_ptr() as *const c_void,
+            campos.river.as_ptr() as *const c_void,
+            campos.mask.as_ptr() as *const c_void,
+            nivel.as_mut_ptr() as *mut c_void,
+            profundidade.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "nucleo Fortran retornou status {status} na superficie de agua"
+        ));
+    }
+    Ok(SuperficieAgua {
+        nivel,
+        profundidade,
+    })
+}
+
+/// Mapa de normais da agua da Ishtar, RGBA8 com normal codificada em
+/// RGB, do gradiente analitico das ondas com dispersao. E a normal
+/// que a superficie 3D do EET usa, junto da textura de cor da agua.
+pub fn mapa_normal_agua(
+    semente: i64,
+    largura: u32,
+    altura: u32,
+    tempo: f32,
+) -> Result<Textura, String> {
+    if largura == 0 || altura == 0 {
+        return Err("dimensao zero no mapa de normais".to_string());
+    }
+    let inicio = Instant::now();
+    let mut rgba = vec![0u8; (largura * altura * 4) as usize];
+    let status = unsafe {
+        ishtar_gerar_normal_agua(
+            semente,
+            largura as c_int,
+            altura as c_int,
+            tempo,
+            rgba.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "nucleo Fortran retornou status {status} no mapa de normais"
+        ));
+    }
+    let mut pedido = Pedido::novo(Tipo::Agua, semente, largura, altura);
+    pedido.tempo = tempo;
+    Ok(Textura {
+        pedido,
+        rgba,
+        tempo_geracao: inicio.elapsed(),
+    })
+}
+
+/// Gera textura de tipo, ou tipo iluminado, direto dos campos do Enki.
+/// O calculo continua no Fortran, inclusive a agua pela regra da
+/// Ishtar. Limiares de bioma sao escolha artistica declarada no
+/// nucleo, para ajustar contra o `biomes.rs`.
+pub fn gerar_campos(
+    campos: &CamposEnki,
+    iluminar: bool,
+    sol_elev: f32,
+    sol_azim: f32,
+) -> Result<Textura, String> {
+    let nn = conferir_campos(campos)?;
     let inicio = Instant::now();
     let mut rgba = vec![0u8; nn * 4];
     let status = unsafe {
@@ -447,7 +557,6 @@ pub fn gerar_campos(
             campos.mundo_m,
             campos.mar_m,
             campos.height.as_ptr() as *const c_void,
-            campos.water.as_ptr() as *const c_void,
             campos.river.as_ptr() as *const c_void,
             campos.temp.as_ptr() as *const c_void,
             campos.humid.as_ptr() as *const c_void,
