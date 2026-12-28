@@ -14,7 +14,7 @@ fn main() {
 
     let gfortran = env::var("GFORTRAN").unwrap_or_else(|_| "gfortran".to_string());
     let status = Command::new(&gfortran)
-        .args(["-O3", "-std=f2008", "-Wall", "-c"])
+        .args(["-O3", "-std=f2008", "-Wall", "-fwrapv", "-fopenmp", "-c"])
         .arg(&fonte)
         .arg("-o")
         .arg(&objeto)
@@ -36,4 +36,5 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", saida.display());
     println!("cargo:rustc-link-lib=static=ishtar_fortran");
     println!("cargo:rustc-link-lib=gfortran");
+    println!("cargo:rustc-link-lib=gomp");
 }

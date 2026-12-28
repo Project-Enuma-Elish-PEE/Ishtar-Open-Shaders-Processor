@@ -5,131 +5,176 @@ Project Enuma Elish. O servidor calcula, o client recebe o buffer pronto.
 Ishtar, deusa do amor e da beleza, cuida da parte bonita do mundo que o
 Enki gera e o Temenanki transmite.
 
-Primeira iteracao, versao 0.1.0. Quatro geradores deterministicos por
-semente: processamento de tipo, ceu, iluminacao e agua.
+Iteracao 2 cientifica, versao 0.2.0. Base auditavel para Mateus completar
+e para a Haruna revisar e mudar. Nao e nivel Haruna e nao promete ser.
+Formulas, fontes, aproximacoes e escolhas artisticas em
+[docs/CIENCIAS.md](docs/CIENCIAS.md).
+
+## Politica de entropia
+
+Correcao da Haruna: o shader roda so no servidor e pode ser entropico,
+nao precisa ser bit a bit preciso como o gerador de mundo Enki. Placa de
+video tambem e liberada. A semente da reprodutibilidade pratica na mesma
+maquina e no mesmo build, sem promessa de bits identicos entre CPU, GPU,
+compiladores ou arquiteturas. Cache, pacote, hash e compressao continuam
+exatos sobre os bytes produzidos. GPU e caminho opcional desenhado atras
+da mesma C ABI, nao verificado: a maquina de medicao nao tem GPU.
 
 ## Desenho e fronteiras
 
-- `fortran/ishtar.f90`: nucleo em Fortran, como pedido. Processamento de
-  tipo, geracao do ceu, iluminacao e agua vivem aqui, em loops numericos
-  puros sobre ruido de valor periodico e fBm. Biblioteca chamavel via
-  C ABI com `bind(C)`: `ishtar_versao()` e `ishtar_gerar(...)`, saida
-  RGBA8 linha a linha, origem no canto superior esquerdo.
-- `src/lib.rs`: mecanismo em Rust. Fila simples de pedidos, cache por
-  chave completa (tipo, semente, dimensoes, tempo, elevacao e azimute do
-  sol), chamada ao nucleo Fortran e serializacao do buffer pronto para
-  transmitir.
+- `fortran/ishtar.f90`: nucleo Fortran em precisao dupla `real64`.
+  Processamento de tipo, ceu, iluminacao e agua, com gradiente analitico
+  de ruido, fBm, altura e ondas. C ABI com `bind(C)`: `ishtar_versao()`,
+  `ishtar_gerar(...)` e `ishtar_gerar_campos(...)`, saida RGBA8.
+- `fortran/validacao.f90` e `validar.sh`: suite de confirmacao matematica
+  rerodavel, mais o smoke do mecanismo.
+- `src/lib.rs`: mecanismo Rust. Fila, cache por chave completa, chamada
+  ao Fortran, pacote de transmissao cru ou comprimido sem perda e
+  adaptador dos campos do Enki.
 - `src/main.rs`: comandos `amostras`, `smoke` e `bench`.
-- `java/IshtarPreview.java`: interface Java minima de preview das
-  amostras, Swing sem dependencias, no padrao dos launchers do Enki e do
-  Temenanki. Java 17 ou maior.
-
-O mecanismo pode mudar de linguagem sem tocar no calculo: a fronteira e a
-C ABI do nucleo Fortran. Rust e o mecanismo atual porque o Temenanki
-server ja e Rust.
+- `java/IshtarPreview.java`: preview Swing sem dependencias, Java 17 ou
+  maior.
 
 ## Geradores
 
-- `tipo`: classifica cada pixel em agua, areia, grama, floresta, rocha ou
-  neve por altura, umidade e inclinacao de um campo procedural proprio.
-- `ceu`: gradiente por elevacao do sol, disco solar com halo, nuvem fBm
-  com deslocamento por tempo e tinta de por do sol com sol baixo.
-- `agua`: ondas fBm com normal por diferenca finita, difuso e especular
-  do sol, espuma nos cumes.
-- `iluminacao`: cor do tipo sombreada pela normal do campo de altura e
-  pela direcao do sol.
+- `tipo`: classifica por altura, umidade e inclinacao analitica de campo
+  procedural proprio, ou direto dos campos reais do Enki com
+  `gerar_campos`.
+- `ceu`: espalhamento simples Rayleigh e Mie com coeficientes de
+  Bruneton e Neyret 2008 e Hillaire 2020, massa de ar de Kasten e Young
+  1989, disco solar e nuvem fBm artistica.
+- `agua`: 20 ondas de gravidade com dispersao `omega^2 = g k tanh(k h)`,
+  gradiente analitico, Fresnel de Schlick com `n = 1,333` e especular
+  GGX.
+- `iluminacao`: cor do tipo com BRDF difusa de Lambert `albedo/pi`,
+  energia conferida por integral na validacao.
 
-Ruido periodico: as texturas de agua, tipo e iluminacao fecham nas
-bordas e podem repetir em tile. O ceu e panorama, nao tile.
+Agua, tipo e iluminacao fecham nas bordas e repetem em tile, com
+fechamento medido na validacao. O ceu e panorama.
+
+## Campos do Enki
+
+Contrato lido em `Enki-Open-WorldGenerator`, `src/terrain/mod.rs`,
+struct `World`: grade `n` por `n`, `world` e `sea` em metros, `height`
+e `water` em metros, `river`, `temp` e `humid` em 0..1, `mask` 1 dentro
+e 0 fora, indice `j*n+i`. `CamposEnki` e `gerar_campos` recebem os
+vetores emprestados, sem copiar o `World`, e geram tipo ou tipo
+iluminado no Fortran. Limiares de bioma sao escolha artistica declarada,
+para ajustar contra o `biomes.rs` da Haruna.
 
 ## Pacote de transmissao
 
-`Textura::serializar()` produz cabecalho little-endian de 48 bytes mais
-payload RGBA cru, no espirito do protocolo binario v1 do Temenanki:
+Cabecalho little-endian de 48 bytes mais payload, no espirito do
+protocolo binario v1 do Temenanki:
 
 ```
-"ISHT" | versao u16 | tipo u8 | reservado u8 | largura u32 | altura u32 |
+"ISHT" | versao u16 | tipo u8 | comprimido u8 | largura u32 | altura u32 |
 semente i64 | tempo f32 | sol_elev f32 | sol_azim f32 |
-tamanho_payload u32 | fnv1a64 do payload u64 | payload RGBA8
+tamanho_payload u32 | fnv1a64 do payload original u64 | payload
 ```
 
-Uma textura 512x512 viaja com 1.048.624 bytes. Compressao do payload
-fica para a integracao, quando o formato final for combinado com a
-Haruna.
+Payload cru e RGBA8. Payload comprimido, byte `comprimido` igual a 1, e
+filtro Sub ou Up por linha mais LZ77, sem perda, com ida e volta exata
+conferida no smoke. Em 512x512 o pacote cru tem 1.048.624 bytes e o
+comprimido fica entre 241.860 bytes no ceu e 740.287 bytes na
+iluminacao, medido abaixo.
 
 ## Como pluga no Temenanki-Server
 
-Hoje o Temenanki-Online tem `server/` em Rust que carrega o `.bin` do
-Enki e transmite chunks por TCP no protocolo v1, e o cliente pede chunks
-ao redor do jogador. Quando a Haruna separar o Temenanki-Server do
-Client, a Ishtar entra como biblioteca do lado do servidor:
+Quando a Haruna separar o Temenanki-Server do Client, a Ishtar entra como
+biblioteca do lado do servidor, dependencia de caminho como a biblioteca
+do Enki ja e usada. Pedido de textura vira `Pedido` na fila, cache hit
+responde sem recalcular, cache miss chama o Fortran uma vez e a resposta
+viaja como pacote ao lado de `WORLD`, `CHUNK` e `PROPS`, com tipo de
+mensagem novo a combinar com a Haruna. O formato acima e proposta desta
+ferramenta, nao API existente do Temenanki.
 
-1. O servidor adiciona a Ishtar como dependencia de caminho, do mesmo
-   jeito que ja usa a biblioteca do Enki por caminho.
-2. Pedido de textura do client vira um `Pedido` na fila do `Mecanismo`.
-3. Cache hit responde sem recalcular. Cache miss chama o nucleo Fortran
-   uma vez e guarda o resultado para os proximos clients.
-4. A resposta viaja como pacote serializado, ao lado das mensagens
-   `WORLD`, `CHUNK` e `PROPS` do protocolo, com tipo de mensagem novo a
-   combinar com a Haruna. Nada disso foi inventado aqui: o formato acima
-   e proposta desta ferramenta, nao API existente do Temenanki.
+## Build, validacao e uso
 
-O que nao foi confirmado lendo os repositorios: tipos internos do
-`World` do Enki alem dos campos por celula citados no README (`height`,
-`water`, `river`, `temp`, `humid`, `color`), detalhes do protocolo alem
-do resumo v1 e qualquer API de textura, que nao existe ainda nos dois
-projetos. A classificacao de tipo desta iteracao usa campo procedural
-proprio; ligar nos campos reais do Enki e o proximo passo combinado.
-
-## Build e uso
-
-Pre-requisitos: Rust, gfortran e, para o preview, Java 17 ou maior.
+Pre-requisitos: Rust, gfortran com OpenMP e, para o preview, Java 17 ou
+maior. O build usa `-fwrapv` porque o hash de ruido depende de overflow
+de inteiro com sinal definido.
 
 ```
 cargo build --release
+./validar.sh
 ./target/release/ishtar smoke
 ./target/release/ishtar amostras amostras
-./target/release/ishtar bench
+OMP_NUM_THREADS=1 ./target/release/ishtar bench
 cd java && javac -d out IshtarPreview.java && java -cp out IshtarPreview ../amostras
 ```
 
-Se o gfortran estiver fora do PATH, aponte `GFORTRAN` para o binario no
-build e garanta a `libgfortran` no caminho de bibliotecas ao rodar.
+Se o gfortran estiver fora do PATH, aponte `GFORTRAN` para o binario e
+garanta `libgfortran` e `libgomp` no caminho de bibliotecas ao rodar.
 
-## Numeros medidos
+## Validacao matematica, numeros reais
 
-Maquina da medicao: VM Linux x86_64, 4 nucleos visiveis de AMD EPYC
-9D25, AVX2 e AVX-512 disponiveis, gfortran 16.2.0 com `-O3`, um thread.
-Nao e o T490 nem o servidor final, entao trate como ordem de grandeza.
+Saida de `./validar.sh` nesta maquina, tudo passou:
 
-Mediana de 5 geracoes por tamanho, semente variando:
+- Integral da fase Rayleigh igual a 1, erro 1,07e-14.
+- Integral da fase Mie `g = 0,8` igual a 1, erro 7,77e-15.
+- Massa de ar no zenite erro 2,88e-4, no horizonte 37,9196, monotona.
+- Dispersao contra a formula, erro relativo maximo 2,23e-16. Limite raso
+  erro 6,67e-7, limite fundo erro 1,12e-16.
+- `F0` da agua 0,020373, Fresnel normal e rasante exatos no teste.
+- Energia de Lambert com albedo 0,7 sai 0,7, erro 2,22e-16.
+- Gradiente analitico do fBm contra diferenca central: erro cai de
+  4,12 em `h = 1e-2` para 2,37e-10 em `h = 1e-7`, razao perto de 100 por
+  decada, ordem 2 ate o piso de `real64`.
+- Gradiente da altura erro 1,89e-9, gradiente da agua erro 1,42e-9 m/m.
+- Tile do fBm fecha com diferenca 0, tile da agua com 4,62e-15 m.
+- Radiancia do ceu finita e nao negativa, azul maior que verde maior que
+  vermelho com sol alto.
+- Smoke com 36 checagens: quatro geradores, determinismo pratico por
+  semente, cache, pacote, compressao ida e volta exata nos quatro,
+  campos do Enki sinteticos com resposta conhecida e erros limpos.
+- Amostras identicas byte a byte com 1 e 4 threads OpenMP nesta maquina.
 
-| gerador | 256x256 | 512x512 | 1024x1024 | pacote 512x512 |
+## Desempenho antes e depois
+
+Maquina: VM Linux x86_64, 4 nucleos visiveis de AMD EPYC 9D25, AVX2 e
+AVX-512 disponiveis, cota de CPU compartilhada, gfortran 16.2.0 com
+`-O3`, um thread, mediana de 5. Nao e o servidor final. No processador
+de Mateus, single-core demora cerca do dobro desta VM, dito por ele,
+entao multiplique os tempos por cerca de 2 para estimar la.
+
+512x512, iteracao 1 em `f32` com diferenca finita contra iteracao 2 em
+`real64` com fisica fechada e gradiente analitico:
+
+| gerador | antes | depois | leitura |
+| --- | --- | --- | --- |
+| ceu | 25,38 ms | 71,68 ms | fisica de espalhamento em `real64` custa |
+| agua | 62,55 ms | 76,58 ms | 20 ondas com dispersao, componentes precomputados |
+| tipo | 82,34 ms | 54,64 ms | gradiente analitico ganha da diferenca finita |
+| iluminacao | 146,50 ms | 56,30 ms | sem reavaliar altura, maior ganho |
+
+Pacote comprimido em 512x512, com tempo de compressao medido:
+
+| gerador | cru | comprimido | fracao | compressao |
 | --- | --- | --- | --- | --- |
-| ceu | 6,33 ms | 25,19 ms | 101,14 ms | 1.048.624 bytes |
-| agua | 15,27 ms | 62,01 ms | 250,12 ms | 1.048.624 bytes |
-| tipo | 19,65 ms | 80,69 ms | 332,69 ms | 1.048.624 bytes |
-| iluminacao | 36,05 ms | 149,11 ms | 571,98 ms | 1.048.624 bytes |
+| ceu | 1.048.624 | 241.860 | 23,1% | 18,75 ms |
+| agua | 1.048.624 | 383.400 | 36,6% | 20,49 ms |
+| tipo | 1.048.624 | 571.817 | 54,5% | 23,01 ms |
+| iluminacao | 1.048.624 | 740.287 | 70,6% | 27,43 ms |
 
-O smoke cobre os quatro geradores, buffer completo, alfa opaco,
-determinismo por semente, sensibilidade a semente, cache hit e miss
-pela fila, contadores, serializacao com hash conferido e erro limpo em
-dimensao zero. Amostras reais em `amostras/`: `ceu.png`,
-`ceu-por-do-sol.png`, `agua.png`, `tipo.png` e `iluminacao.png`, todas
-com semente 7.
+OpenMP por linhas esta ligado e o resultado nao muda com o numero de
+threads no teste feito. O ganho paralelo nesta VM e ruidoso por cota de
+CPU compartilhada, entao nenhum speedup paralelo e prometido aqui. Meça
+no servidor com `OMP_NUM_THREADS` variando.
 
 ## Limites honestos
 
-- Um thread so. Paralelizar por linhas no Fortran ou por pedidos no Rust
-  e caminho obvio, ainda nao feito.
-- Iluminacao e a mais cara porque avalia o campo de altura varias vezes
-  por pixel. Cache de altura por semente corta isso, ainda nao feito.
-- Sem compressao no pacote: RGBA cru. PNG das amostras usa blocos stored,
-  sem compressao de verdade, so para preview.
-- Campo de tipo proprio, ainda nao ligado aos campos do Enki.
-- Ceu e panorama simples, sem equiretangular de verdade nem estrelas.
-- Preview Java conferido em modo headless e por compilacao. Janela Swing
-  nao foi aberta na maquina da medicao, que nao tem display.
+- Base auditavel, nao nivel Haruna. Ela provavelmente vai mudar limiares
+  de bioma, espectro de ondas, exposicao e talvez o ceu inteiro.
+- Ceu sem espalhamento multiplo e sem ozonio, aproximacao declarada em
+  `docs/CIENCIAS.md`.
+- GPU desenhada e nao verificada, sem hardware nesta maquina.
+- Compressao propria simples, pior que PNG ou zstd de verdade. Serve
+  para o pacote nao viajar cru enquanto o formato final nao fecha.
+- Preview Java conferido headless com 5 amostras. Janela Swing nao foi
+  aberta na maquina de medicao, que nao tem display.
+- Campos do Enki conferidos com grade sintetica de resposta conhecida,
+  nao com um `World` real gerado pelo Enki.
 
 ## Licenca
 

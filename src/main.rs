@@ -1,4 +1,7 @@
-use ishtar::{escrever_png, fnv1a64, gerar, versao_nucleo, Mecanismo, Pedido, Tipo};
+use ishtar::{
+    comprimir, descomprimir, escrever_png, fnv1a64, gerar, gerar_campos, versao_nucleo,
+    CamposEnki, Mecanismo, Pedido, Tipo,
+};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -82,7 +85,7 @@ fn comando_smoke() -> i32 {
         }
     };
 
-    checar("versao do nucleo Fortran e 1", versao_nucleo() == 1);
+    checar("versao do nucleo Fortran e 2", versao_nucleo() == 2);
 
     for tipo in [Tipo::Ceu, Tipo::Agua, Tipo::Iluminacao, Tipo::Classificacao] {
         let pedido = Pedido::novo(tipo, 42, 128, 128);
@@ -144,6 +147,83 @@ fn comando_smoke() -> i32 {
         &pacote[48..] == a.rgba.as_slice(),
     );
 
+    // Compressao sem perda: ida e volta exata nos quatro geradores.
+    for tipo in [Tipo::Ceu, Tipo::Agua, Tipo::Iluminacao, Tipo::Classificacao] {
+        let t = gerar(Pedido::novo(tipo, 7, 256, 256)).unwrap();
+        let comp = comprimir(&t.rgba, 256);
+        let volta = descomprimir(&comp, 256, 256).unwrap();
+        checar(
+            &format!(
+                "{} compressao ida e volta exata, {} para {} bytes",
+                tipo.nome(),
+                t.rgba.len(),
+                comp.len()
+            ),
+            volta == t.rgba && comp.len() < t.rgba.len(),
+        );
+        let pacote = t.serializar_comprimido();
+        checar(
+            &format!("{} pacote comprimido menor que o cru", tipo.nome()),
+            pacote.len() < t.serializar().len() && pacote[7] == 1,
+        );
+    }
+
+    // Campos do Enki sinteticos com resposta conhecida.
+    {
+        let n = 64usize;
+        let nn = n * n;
+        let mut height = vec![100.0f32; nn];
+        let mut water = vec![100.0f32; nn];
+        let river = vec![0.0f32; nn];
+        let temp = vec![0.6f32; nn];
+        let humid = vec![0.6f32; nn];
+        let mut mask = vec![1u8; nn];
+        // Metade esquerda abaixo do mar com agua, direita terra plana.
+        for j in 0..n {
+            for i in 0..n / 2 {
+                height[j * n + i] = -50.0;
+                water[j * n + i] = 0.0;
+            }
+        }
+        mask[0] = 0;
+        let campos = CamposEnki {
+            n,
+            mundo_m: 28960.0,
+            mar_m: 0.0,
+            height: &height,
+            water: &water,
+            river: &river,
+            temp: &temp,
+            humid: &humid,
+            mask: &mask,
+        };
+        let t = gerar_campos(&campos, false, 0.9, 0.7).unwrap();
+        let px = |i: usize, j: usize| &t.rgba[(j * n + i) * 4..(j * n + i) * 4 + 4];
+        checar("campos Enki: fora da mascara e escuro", px(0, 0)[0] < 30);
+        checar(
+            "campos Enki: metade submersa e azul de agua",
+            px(8, 32)[2] > px(8, 32)[0] + 40,
+        );
+        checar(
+            "campos Enki: terra plana e verde",
+            px(56, 32)[1] > px(56, 32)[0] && px(56, 32)[1] > px(56, 32)[2],
+        );
+        let ti = gerar_campos(&campos, true, 0.9, 0.7).unwrap();
+        checar(
+            "campos Enki iluminado difere do tipo puro",
+            ti.rgba != t.rgba,
+        );
+        let mut curto = CamposEnki { ..CamposEnki {
+            n, mundo_m: 1.0, mar_m: 0.0, height: &height, water: &water,
+            river: &river, temp: &temp, humid: &humid, mask: &mask,
+        } };
+        curto.height = &height[..10];
+        checar(
+            "campos Enki com tamanho errado e erro limpo",
+            gerar_campos(&curto, false, 0.9, 0.7).is_err(),
+        );
+    }
+
     // Erros limpos.
     checar(
         "dimensao zero e erro, nao crash",
@@ -172,15 +252,22 @@ fn comando_bench() -> i32 {
                 pacote_len = textura.serializar().len();
             }
             tempos.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let exemplo = gerar(Pedido::novo(tipo, 7, lado, lado)).unwrap();
+            let inicio_c = Instant::now();
+            let comp = comprimir(&exemplo.rgba, lado as usize);
+            let tempo_c = inicio_c.elapsed().as_secs_f64() * 1000.0;
             println!(
-                "{} {}x{} mediana {:.2} ms min {:.2} ms max {:.2} ms pacote {} bytes",
+                "{} {}x{} mediana {:.2} ms min {:.2} ms max {:.2} ms pacote {} bytes comprimido {} bytes ({:.1}%) em {:.2} ms",
                 tipo.nome(),
                 lado,
                 lado,
                 tempos[2],
                 tempos[0],
                 tempos[4],
-                pacote_len
+                pacote_len,
+                48 + comp.len(),
+                100.0 * (48 + comp.len()) as f64 / pacote_len as f64,
+                tempo_c
             );
         }
     }

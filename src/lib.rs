@@ -297,3 +297,294 @@ fn adler32(dados: &[u8]) -> u32 {
     }
     (b << 16) | a
 }
+
+/// Campos do mundo do Enki, no contrato lido em
+/// Enki-Open-WorldGenerator `src/terrain/mod.rs`, struct `World`:
+/// grade `n` por `n`, `world` e `sea` em metros, `height` e `water`
+/// em metros, `river`, `temp` e `humid` em 0..1, `mask` 1 dentro da
+/// forma e 0 fora. Indice `j * n + i`. Os campos entram emprestados,
+/// sem copiar o `World`.
+pub struct CamposEnki<'a> {
+    pub n: usize,
+    pub mundo_m: f64,
+    pub mar_m: f64,
+    pub height: &'a [f32],
+    pub water: &'a [f32],
+    pub river: &'a [f32],
+    pub temp: &'a [f32],
+    pub humid: &'a [f32],
+    pub mask: &'a [u8],
+}
+
+extern "C" {
+    fn ishtar_gerar_campos(
+        n: c_int,
+        mundo_m: f64,
+        mar_m: f64,
+        height: *const c_void,
+        water: *const c_void,
+        river: *const c_void,
+        temp: *const c_void,
+        humid: *const c_void,
+        mask: *const c_void,
+        iluminar: c_int,
+        sol_elev: c_float,
+        sol_azim: c_float,
+        saida: *mut c_void,
+    ) -> c_int;
+}
+
+/// Gera textura de tipo, ou tipo iluminado, direto dos campos do Enki.
+/// O calculo continua no Fortran. Limiares de bioma sao escolha
+/// artistica declarada no nucleo, para ajustar contra o `biomes.rs`.
+pub fn gerar_campos(
+    campos: &CamposEnki,
+    iluminar: bool,
+    sol_elev: f32,
+    sol_azim: f32,
+) -> Result<Textura, String> {
+    let nn = campos.n.checked_mul(campos.n).ok_or("grade grande demais")?;
+    if campos.n <= 1 {
+        return Err("grade precisa de pelo menos 2 por 2".to_string());
+    }
+    for (nome, len) in [
+        ("height", campos.height.len()),
+        ("water", campos.water.len()),
+        ("river", campos.river.len()),
+        ("temp", campos.temp.len()),
+        ("humid", campos.humid.len()),
+        ("mask", campos.mask.len()),
+    ] {
+        if len != nn {
+            return Err(format!("campo {nome} tem {len} celulas, esperado {nn}"));
+        }
+    }
+    let inicio = Instant::now();
+    let mut rgba = vec![0u8; nn * 4];
+    let status = unsafe {
+        ishtar_gerar_campos(
+            campos.n as c_int,
+            campos.mundo_m,
+            campos.mar_m,
+            campos.height.as_ptr() as *const c_void,
+            campos.water.as_ptr() as *const c_void,
+            campos.river.as_ptr() as *const c_void,
+            campos.temp.as_ptr() as *const c_void,
+            campos.humid.as_ptr() as *const c_void,
+            campos.mask.as_ptr() as *const c_void,
+            if iluminar { 1 } else { 0 },
+            sol_elev,
+            sol_azim,
+            rgba.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status != 0 {
+        return Err(format!("nucleo Fortran retornou status {status} nos campos"));
+    }
+    Ok(Textura {
+        pedido: Pedido {
+            tipo: if iluminar {
+                Tipo::Iluminacao
+            } else {
+                Tipo::Classificacao
+            },
+            semente: 0,
+            largura: campos.n as u32,
+            altura: campos.n as u32,
+            tempo: 0.0,
+            sol_elev,
+            sol_azim,
+        },
+        rgba,
+        tempo_geracao: inicio.elapsed(),
+    })
+}
+
+impl Textura {
+    /// Pacote com payload comprimido: mesmo cabecalho de 48 bytes, byte
+    /// reservado igual a 1, hash do payload original e payload no
+    /// formato filtro por linha mais LZ77 descrito em `comprimir`.
+    /// Cache e transmissao continuam exatos: a compressao e sem perda
+    /// e a ida e volta e conferida no smoke.
+    pub fn serializar_comprimido(&self) -> Vec<u8> {
+        let comprimido = comprimir(&self.rgba, self.pedido.largura as usize);
+        let mut out = Vec::with_capacity(48 + comprimido.len());
+        out.extend_from_slice(b"ISHT");
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.push(self.pedido.tipo as u8);
+        out.push(1);
+        out.extend_from_slice(&self.pedido.largura.to_le_bytes());
+        out.extend_from_slice(&self.pedido.altura.to_le_bytes());
+        out.extend_from_slice(&self.pedido.semente.to_le_bytes());
+        out.extend_from_slice(&self.pedido.tempo.to_le_bytes());
+        out.extend_from_slice(&self.pedido.sol_elev.to_le_bytes());
+        out.extend_from_slice(&self.pedido.sol_azim.to_le_bytes());
+        out.extend_from_slice(&(comprimido.len() as u32).to_le_bytes());
+        out.extend_from_slice(&fnv1a64(&self.rgba).to_le_bytes());
+        out.extend_from_slice(&comprimido);
+        out
+    }
+}
+
+/// Compressao sem perda do RGBA: filtro Sub ou Up por linha, escolhido
+/// pela menor soma de residuos com sinal, depois LZ77 guloso com tabela
+/// hash de 3 bytes e janela de 65535. Formato do fluxo LZ: byte de
+/// controle menor que 128 e corrida literal de controle mais 1 bytes;
+/// maior ou igual a 128 e casamento de controle menos 128 mais 3 bytes
+/// com deslocamento u16 little-endian em seguida.
+pub fn comprimir(rgba: &[u8], largura_px: usize) -> Vec<u8> {
+    let linha = largura_px * 4;
+    if linha == 0 || rgba.len() % linha != 0 {
+        return lz77_comprimir(rgba);
+    }
+    let mut filtrado = Vec::with_capacity(rgba.len() + rgba.len() / linha);
+    for (y, row) in rgba.chunks_exact(linha).enumerate() {
+        let anterior: Option<&[u8]> = if y == 0 {
+            None
+        } else {
+            Some(&rgba[(y - 1) * linha..y * linha])
+        };
+        let mut sub = Vec::with_capacity(linha);
+        let mut up = Vec::with_capacity(linha);
+        for i in 0..linha {
+            let esq = if i >= 4 { row[i - 4] } else { 0 };
+            sub.push(row[i].wrapping_sub(esq));
+            let cima = anterior.map(|a| a[i]).unwrap_or(0);
+            up.push(row[i].wrapping_sub(cima));
+        }
+        let custo = |v: &[u8]| -> u64 {
+            v.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum()
+        };
+        if custo(&sub) <= custo(&up) {
+            filtrado.push(1);
+            filtrado.extend_from_slice(&sub);
+        } else {
+            filtrado.push(2);
+            filtrado.extend_from_slice(&up);
+        }
+    }
+    lz77_comprimir(&filtrado)
+}
+
+/// Inverso exato de `comprimir`.
+pub fn descomprimir(dados: &[u8], largura_px: usize, altura_px: usize) -> Result<Vec<u8>, String> {
+    let linha = largura_px * 4;
+    let filtrado = lz77_descomprimir(dados, altura_px * (linha + 1))?;
+    if filtrado.len() != altura_px * (linha + 1) {
+        return Err("tamanho descomprimido nao confere".to_string());
+    }
+    let mut rgba = vec![0u8; largura_px * altura_px * 4];
+    for y in 0..altura_px {
+        let filtro = filtrado[y * (linha + 1)];
+        let row = &filtrado[y * (linha + 1) + 1..(y + 1) * (linha + 1)];
+        for i in 0..linha {
+            let esq = if i >= 4 { rgba[y * linha + i - 4] } else { 0 };
+            let cima = if y > 0 { rgba[(y - 1) * linha + i] } else { 0 };
+            rgba[y * linha + i] = match filtro {
+                1 => row[i].wrapping_add(esq),
+                2 => row[i].wrapping_add(cima),
+                outro => return Err(format!("filtro desconhecido {outro}")),
+            };
+        }
+    }
+    Ok(rgba)
+}
+
+fn lz77_comprimir(dados: &[u8]) -> Vec<u8> {
+    const HASH_BITS: u32 = 15;
+    let mut tabela = vec![usize::MAX; 1 << HASH_BITS];
+    let mut anterior = vec![usize::MAX; dados.len()];
+    let hash = |i: usize| -> usize {
+        let v = (dados[i] as u32) << 16 | (dados[i + 1] as u32) << 8 | dados[i + 2] as u32;
+        (v.wrapping_mul(0x9E3779B1) >> (32 - HASH_BITS)) as usize
+    };
+    let mut out = Vec::with_capacity(dados.len() / 2);
+    let mut i = 0usize;
+    let mut literal_ini = 0usize;
+    let emitir_literal = |out: &mut Vec<u8>, dados: &[u8], ini: usize, fim: usize| {
+        let mut p = ini;
+        while p < fim {
+            let n = (fim - p).min(128);
+            out.push((n - 1) as u8);
+            out.extend_from_slice(&dados[p..p + n]);
+            p += n;
+        }
+    };
+    while i + 3 <= dados.len() {
+        let h = hash(i);
+        let mut cand = tabela[h];
+        anterior[i] = cand;
+        tabela[h] = i;
+        let mut melhor_len = 0usize;
+        let mut melhor_off = 0usize;
+        let mut tentativas = 0;
+        while cand != usize::MAX && i - cand <= 65535 && tentativas < 8 {
+            let max_len = (dados.len() - i).min(130);
+            let mut len = 0;
+            while len < max_len && dados[cand + len] == dados[i + len] {
+                len += 1;
+            }
+            if len > melhor_len {
+                melhor_len = len;
+                melhor_off = i - cand;
+                if len >= 130 {
+                    break;
+                }
+            }
+            cand = anterior[cand];
+            tentativas += 1;
+        }
+        if melhor_len >= 4 {
+            emitir_literal(&mut out, dados, literal_ini, i);
+            out.push((128 + melhor_len - 3) as u8);
+            out.extend_from_slice(&(melhor_off as u16).to_le_bytes());
+            let fim = i + melhor_len;
+            i += 1;
+            while i < fim && i + 3 <= dados.len() {
+                let h = hash(i);
+                anterior[i] = tabela[h];
+                tabela[h] = i;
+                i += 1;
+            }
+            i = fim;
+            literal_ini = i;
+        } else {
+            i += 1;
+        }
+    }
+    emitir_literal(&mut out, dados, literal_ini, dados.len());
+    out
+}
+
+fn lz77_descomprimir(dados: &[u8], esperado: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(esperado);
+    let mut i = 0usize;
+    while i < dados.len() {
+        let controle = dados[i];
+        i += 1;
+        if controle < 128 {
+            let n = controle as usize + 1;
+            if i + n > dados.len() {
+                return Err("literal truncado".to_string());
+            }
+            out.extend_from_slice(&dados[i..i + n]);
+            i += n;
+        } else {
+            let n = controle as usize - 128 + 3;
+            if i + 2 > dados.len() {
+                return Err("casamento truncado".to_string());
+            }
+            let off = u16::from_le_bytes([dados[i], dados[i + 1]]) as usize;
+            i += 2;
+            if off == 0 || off > out.len() {
+                return Err("deslocamento invalido".to_string());
+            }
+            let ini = out.len() - off;
+            for k in 0..n {
+                let b = out[ini + k];
+                out.push(b);
+            }
+        }
+    }
+    Ok(out)
+}
