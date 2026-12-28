@@ -52,6 +52,9 @@ import java.util.stream.Stream;
  */
 public final class IshtarPreview extends JFrame {
     private static final String[] TIPOS_PADRAO = {"ceu", "agua", "iluminacao", "tipo"};
+    private static final String[] GENEROS_PADRAO = {"sem-nuvem", "cirrus", "cirrocumulus",
+        "cirrostratus", "altocumulus", "altostratus", "nimbostratus", "stratocumulus",
+        "stratus", "cumulus", "cumulonimbus"};
     private static final Path CONFIG = Path.of("ishtar.properties");
 
     private final Properties cfg = new Properties();
@@ -62,6 +65,8 @@ public final class IshtarPreview extends JFrame {
     private final JTextField outDir = new JTextField("amostras", 30);
     private final JComboBox<String> tipo = new JComboBox<>(TIPOS_PADRAO);
     private final JLabel tipoDesc = new JLabel(" ");
+    private final JComboBox<String> genero = new JComboBox<>(GENEROS_PADRAO);
+    private final JLabel generoDesc = new JLabel(" ");
     private final JSpinner seed = spin(7L, 0L, 4_294_967_295L, 1L, "0");
     private final JButton rndSeed = new JButton("Aleatória");
     private final JSpinner width = spin(512, 16, 4096, 16, "0");
@@ -73,7 +78,7 @@ public final class IshtarPreview extends JFrame {
     private final JSlider solAzim = new JSlider(0, 628, 70);
     private final JLabel solAzimValor = new JLabel("0.70");
     private final JCheckBox aoVivo = new JCheckBox("Preview ao vivo ao mudar parâmetro", true);
-    private final JCheckBox animar = new JCheckBox("Animar tempo da água", false);
+    private final JCheckBox animar = new JCheckBox("Animar tempo (água e nuvem)", false);
 
     // ---- ações e saída ----
     private final JButton gerar = new JButton("Gerar");
@@ -130,6 +135,7 @@ public final class IshtarPreview extends JFrame {
         binary.setText(cfg.getProperty("binary", binario.toString()));
         outDir.setText(saida != null ? saida.toString() : cfg.getProperty("outDir", "amostras"));
         tipo.setSelectedItem(cfg.getProperty("tipo", "agua"));
+        genero.setSelectedItem(cfg.getProperty("genero", "cumulus"));
         seed.setValue(longCfg("seed", 7L));
         width.setValue((int) longCfg("width", 512));
         height.setValue((int) longCfg("height", 512));
@@ -187,6 +193,7 @@ public final class IshtarPreview extends JFrame {
         setLocationRelativeTo(null);
         append("Ishtar pronta. Gerar calcula a textura no Fortran e mostra o preview.");
         SwingUtilities.invokeLater(this::loadTipos);
+        SwingUtilities.invokeLater(this::loadGeneros);
     }
 
     // ================================================================ config
@@ -219,6 +226,8 @@ public final class IshtarPreview extends JFrame {
         cfg.setProperty("outDir", outDir.getText().trim().isEmpty() ? "amostras" : outDir.getText().trim());
         Object t = tipo.getSelectedItem();
         cfg.setProperty("tipo", t == null ? "agua" : t.toString());
+        Object g = genero.getSelectedItem();
+        cfg.setProperty("genero", g == null ? "cumulus" : g.toString());
         cfg.setProperty("seed", String.valueOf(num(seed).longValue()));
         cfg.setProperty("width", String.valueOf(num(width).intValue()));
         cfg.setProperty("height", String.valueOf(num(height).intValue()));
@@ -236,7 +245,7 @@ public final class IshtarPreview extends JFrame {
         amostras.addActionListener(e -> startEngine(
             List.of(binary.getText().trim(), "amostras", outPath().toString()), "amostras",
             this::refreshSamples));
-        amostras.setToolTipText("Gerar as cinco amostras padrão na pasta de saída");
+        amostras.setToolTipText("Gerar as amostras padrão e os 10 gêneros de nuvem na pasta de saída");
         bench.addActionListener(e -> startEngine(
             List.of(binary.getText().trim(), "bench"), "bench", null));
         bench.setToolTipText("Medir os quatro geradores em 256, 512 e 1024");
@@ -339,6 +348,9 @@ public final class IshtarPreview extends JFrame {
         y = section(p, "Sol", y);
         y = row(p, "Elevação (rad)", sliderRow(solElev, solElevValor), y);
         y = row(p, "Azimute (rad)", sliderRow(solAzim, solAzimValor), y);
+        y = section(p, "Céu", y);
+        y = row(p, "Gênero de nuvem", genero, y);
+        y = row(p, "", generoDesc, y);
         y = section(p, "Preview", y);
         y = row(p, "", aoVivo, y);
         y = section(p, "Saída", y);
@@ -690,18 +702,36 @@ public final class IshtarPreview extends JFrame {
     private void syncTipoMode() {
         String t = String.valueOf(tipo.getSelectedItem());
         boolean agua = "agua".equals(t);
-        boolean sol = "ceu".equals(t) || "iluminacao".equals(t);
-        tempo.setEnabled(agua);
-        animar.setEnabled(agua);
+        boolean ceu = "ceu".equals(t);
+        boolean sol = ceu || "iluminacao".equals(t);
+        tempo.setEnabled(agua || ceu);
+        animar.setEnabled(agua || ceu);
+        genero.setEnabled(ceu);
+        generoDesc.setEnabled(ceu);
         solElev.setEnabled(sol);
         solAzim.setEnabled(sol);
         tipoDesc.setText(switch (t) {
-            case "ceu" -> "espalhamento Rayleigh e Mie, disco solar";
+            case "ceu" -> "atmosfera esférica, ozônio, nuvem volumétrica";
             case "agua" -> "ondas com dispersão, Fresnel, especular GGX";
             case "iluminacao" -> "tipo com BRDF difusa de Lambert";
             default -> "classificação procedural de bioma";
         });
         tipoDesc.setForeground(Color.GRAY);
+        String g = String.valueOf(genero.getSelectedItem());
+        generoDesc.setText(switch (g) {
+            case "sem-nuvem" -> "só a atmosfera, sem nuvem";
+            case "cirrus" -> "8 a 9 km, fino e fibroso";
+            case "cirrocumulus" -> "7 a 7,3 km, grãos altos";
+            case "cirrostratus" -> "7 a 9 km, véu alto";
+            case "altocumulus" -> "4 a 4,4 km, carneirinhos";
+            case "altostratus" -> "3 a 5 km, camada média";
+            case "nimbostratus" -> "1 a 4 km, chuva contínua";
+            case "stratocumulus" -> "1 a 1,5 km, rolos baixos";
+            case "stratus" -> "0,3 a 0,7 km, nevoeiro em camada";
+            case "cumulonimbus" -> "1 a 12 km, torre de tempestade";
+            default -> "1 a 2,5 km, nuvens de bom tempo";
+        });
+        generoDesc.setForeground(Color.GRAY);
     }
 
     private void syncSliderLabels() {
@@ -783,7 +813,10 @@ public final class IshtarPreview extends JFrame {
     private void gerarAtual() {
         if (!validateBinary()) return;
         String t = String.valueOf(tipo.getSelectedItem());
-        Path saida = outPath().resolve(t + "-s" + num(seed).longValue() + ".png");
+        String g = String.valueOf(genero.getSelectedItem());
+        Path saida = outPath().resolve("ceu".equals(t)
+            ? t + "-" + g + "-s" + num(seed).longValue() + ".png"
+            : t + "-s" + num(seed).longValue() + ".png");
         ultimaGerada = saida;
         List<String> comando = new ArrayList<>(List.of(
             binary.getText().trim(), "gerar",
@@ -794,6 +827,7 @@ public final class IshtarPreview extends JFrame {
             "--tempo", String.format(Locale.ROOT, "%.1f", tempo.getValue() / 10.0),
             "--sol-elev", String.format(Locale.ROOT, "%.2f", solElev.getValue() / 100.0),
             "--sol-azim", String.format(Locale.ROOT, "%.2f", solAzim.getValue() / 100.0),
+            "--genero", g,
             "--out", saida.toString()));
         startEngine(comando, "gerar " + t, () -> {
             showImage(saida);
@@ -902,6 +936,24 @@ public final class IshtarPreview extends JFrame {
         });
     }
 
+    /** Combo de gêneros montado pelo próprio gerador, comando generos. */
+    private void loadGeneros() {
+        if (!validateBinary()) return;
+        runCaptureAsync(List.of(binary.getText().trim(), "generos"), linhas -> {
+            List<String> nomes = new ArrayList<>();
+            for (String line : linhas) {
+                String[] f = line.split("\\|", 2);
+                if (f.length == 2) nomes.add(f[0]);
+            }
+            if (nomes.isEmpty()) return;
+            String atual = String.valueOf(genero.getSelectedItem());
+            genero.removeAllItems();
+            nomes.forEach(genero::addItem);
+            genero.setSelectedItem(atual);
+            syncTipoMode();
+        });
+    }
+
     private void loadParams(boolean force) {
         if ((paramsLoaded && !force) || !validateBinary()) return;
         runCaptureAsync(List.of(binary.getText().trim(), "params"), linhas -> {
@@ -931,6 +983,7 @@ public final class IshtarPreview extends JFrame {
             case "tempo" -> String.format(Locale.ROOT, "%.1f", tempo.getValue() / 10.0);
             case "sol_elev" -> String.format(Locale.ROOT, "%.2f", solElev.getValue() / 100.0);
             case "sol_azim" -> String.format(Locale.ROOT, "%.2f", solAzim.getValue() / 100.0);
+            case "genero" -> String.valueOf(genero.getSelectedItem());
             default -> padrao;
         };
     }
@@ -948,6 +1001,7 @@ public final class IshtarPreview extends JFrame {
                     case "tempo" -> tempo.setValue((int) Math.round(Double.parseDouble(val) * 10));
                     case "sol_elev" -> solElev.setValue((int) Math.round(Double.parseDouble(val) * 100));
                     case "sol_azim" -> solAzim.setValue((int) Math.round(Double.parseDouble(val) * 100));
+                    case "genero" -> genero.setSelectedItem(val);
                     default -> append("parâmetro desconhecido: " + chave);
                 }
             } catch (RuntimeException e) {
@@ -962,6 +1016,10 @@ public final class IshtarPreview extends JFrame {
     // ================================================================ ao vivo
     private void wireLive() {
         tipo.addActionListener(e -> {
+            syncTipoMode();
+            liveTimer.restart();
+        });
+        genero.addActionListener(e -> {
             syncTipoMode();
             liveTimer.restart();
         });
@@ -1160,6 +1218,7 @@ public final class IshtarPreview extends JFrame {
                 List<String> comando = List.of(binario.toString(), "gerar",
                     "--tipo", t, "--seed", "7", "--w", "256", "--h", "256",
                     "--tempo", "3.0", "--sol-elev", "0.65", "--sol-azim", "0.7",
+                    "--genero", "cumulus",
                     "--out", out.toString());
                 Process processo = new ProcessBuilder(comando).redirectErrorStream(true).start();
                 System.out.print(new String(processo.getInputStream().readAllBytes(),

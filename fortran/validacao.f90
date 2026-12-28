@@ -1,4 +1,4 @@
-! Suite de validacao matematica da Ishtar, iteracao 2.
+! Suite de validacao matematica da Ishtar, iteracao 3.
 ! Cada teste compara contra solucao conhecida, integral fechada ou
 ! convergencia de diferenca finita central. Sai com codigo 1 se algo
 ! falhar. Rodar com ./validar.sh na raiz do repositorio.
@@ -10,6 +10,10 @@ program validacao
   real(dp) :: soma, mu, dmu, erro, h, u0, v0
   real(dp) :: val, du, dv, vp, vm, du_fd, dv_fd, erro_ant, razao
   real(dp) :: rad(3), k, omega, esperado
+  real(dp) :: rho_r, rho_m, rho_o, tau(3), trans(3), d(3), sol(3)
+  real(dp) :: rad_ref(3), zb, zt, sigma, cobertura, escala(3)
+  real(dp) :: rho, sigma_ext, ponto(3)
+  integer :: ruido, perfil, genero, passos
   real(dp), parameter :: PI = 3.14159265358979323846_dp
 
   falhas = 0
@@ -141,6 +145,168 @@ program validacao
   erro = 0.0_dp
   if (any(rad < 0.0_dp) .or. any(rad /= rad)) erro = 1.0_dp
   call checar("por do sol finito e nao negativo, violacao", erro, 0.0_dp)
+
+  ! 11. Densidades da atmosfera nos pontos conhecidos.
+  call densidades_atm(0.0_dp, rho_r, rho_m, rho_o)
+  call checar("densidade no solo rhoR=rhoM=1 rhoO=0", &
+    max(abs(rho_r - 1.0_dp), abs(rho_m - 1.0_dp), abs(rho_o)), 1.0e-14_dp)
+  call densidades_atm(8.0_dp, rho_r, rho_m, rho_o)
+  call checar("rhoR em 8 km = exp(-1)", abs(rho_r - exp(-1.0_dp)), 1.0e-14_dp)
+  call densidades_atm(25.0_dp, rho_r, rho_m, rho_o)
+  call checar("rhoO no pico de 25 km = 1", abs(rho_o - 1.0_dp), 1.0e-14_dp)
+  call densidades_atm(40.0_dp, rho_r, rho_m, rho_o)
+  call checar("rhoO em 40 km = 0", abs(rho_o), 1.0e-14_dp)
+
+  ! 12. Fase Henyey-Greenstein e fase da nuvem normalizadas.
+  do j = 1, 2
+    soma = 0.0_dp
+    do i = 0, 400000
+      mu = -1.0_dp + real(i, dp) * (2.0_dp / 400000.0_dp)
+      if (j == 1) then
+        soma = soma + fase_hg(mu, 0.8_dp) * peso_simpson(i, 400000)
+      else
+        soma = soma + fase_nuvem(mu) * peso_simpson(i, 400000)
+      end if
+    end do
+    soma = 2.0_dp * PI * soma * (2.0_dp / 400000.0_dp) / 3.0_dp
+    if (j == 1) then
+      call checar("integral da fase HG g=0.8 = 1", abs(soma - 1.0_dp), 1.0e-7_dp)
+    else
+      call checar("integral da fase da nuvem = 1", abs(soma - 1.0_dp), 1.0e-7_dp)
+    end if
+  end do
+
+  ! 13. Transmitancia vertical contra a integral analitica das
+  ! densidades: Rayleigh 8(1-exp(-60/8)), Mie 1.2(1-exp(-50)) e
+  ! ozonio com integral 15 km do triangulo entre 10 e 40 km.
+  call profundidade_optica(0.0_dp, 1.0_dp, tau, 4096)
+  esperado = 0.0_dp
+  erro = 0.0_dp
+  block
+    real(dp) :: beta_r(3), beta_o(3), tau_esp(3)
+    beta_r = [5.802e-3_dp, 13.558e-3_dp, 33.100e-3_dp]
+    beta_o = [0.650e-3_dp, 1.881e-3_dp, 0.085e-3_dp]
+    tau_esp = beta_r * 8.0_dp * (1.0_dp - exp(-60.0_dp / 8.0_dp)) + &
+              8.396e-3_dp * 1.2_dp + beta_o * 15.0_dp
+    erro = maxval(abs(tau - tau_esp) / tau_esp)
+    write(*,'(a,3es14.6)') "  tau vertical RGB: ", tau
+  end block
+  call checar("tau vertical contra analitico, erro relativo max", erro, 1.0e-5_dp)
+  call transmitancia_lut(0.0_dp, 1.0_dp, trans)
+  erro = maxval(abs(trans - exp(-tau)) / exp(-tau))
+  call checar("transmitancia da tabela no zenite, erro relativo", erro, 5.0e-3_dp)
+  ! Erro da tabela contra a integral direta em grade de altitude e mu.
+  erro = 0.0_dp
+  do i = 0, 12
+    do j = 0, 20
+      h = 30.0_dp * (real(i, dp) / 12.0_dp)**2
+      mu = -0.2_dp + 1.2_dp * real(j, dp) / 20.0_dp
+      ! Abaixo do limbo a sombra da Terra zera o termo e a tabela nao
+      ! e usada; a descontinuidade ali e da geometria, nao da tabela.
+      if (mu < -sqrt(max(0.0_dp, 1.0_dp - (6360.0_dp / (6360.0_dp + h))**2)) &
+          + 0.01_dp) cycle
+      call profundidade_optica(h, mu, tau, 1024)
+      call transmitancia_lut(h, mu, trans)
+      erro = max(erro, maxval(abs(trans - exp(-tau))))
+    end do
+  end do
+  write(*,'(a,es14.6)') "  erro max da tabela de transmitancia: ", erro
+  call checar("tabela de transmitancia contra integral direta", erro, 5.0e-3_dp)
+
+  ! 14. Sombra da Terra: noite no solo, dia no alto do mesmo lado.
+  sol = [0.0_dp, 0.05_dp, sqrt(1.0_dp - 0.05_dp**2)]
+  ponto = [0.0_dp, 6360.6_dp, 0.0_dp]
+  erro = abs(sombra_terra(ponto, sol) - 1.0_dp)
+  ponto = [0.0_dp, -6360.6_dp, 0.0_dp]
+  erro = erro + abs(sombra_terra(ponto, sol))
+  sol = [0.0_dp, 0.0_dp, 1.0_dp]
+  ponto = [0.0_dp, -6360.6_dp, 0.0_dp]
+  erro = erro + abs(sombra_terra(ponto, sol) - 1.0_dp)
+  call checar("sombra da Terra dia e noite, violacao", erro, 0.0_dp)
+
+  ! 15. Tabela dos generos, perfil nas bordas e densidade na faixa.
+  erro = 0.0_dp
+  do genero = 1, N_GENEROS
+    call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
+    if (zt <= zb .or. sigma <= 0.0_dp .or. cobertura <= 0.0_dp .or. &
+        cobertura > 1.0_dp .or. any(escala <= 0.0_dp)) erro = erro + 1.0_dp
+    if (abs(perfil_nuvem(genero, 0.0_dp)) > 1.0e-14_dp) erro = erro + 1.0_dp
+    if (abs(perfil_nuvem(genero, 1.0_dp)) > 1.0e-14_dp) erro = erro + 1.0_dp
+    if (perfil_nuvem(genero, 0.5_dp) <= 0.0_dp) erro = erro + 1.0_dp
+    call densidade_nuvem(genero, 1.3_dp, zb - 0.1_dp, -2.1_dp, &
+                         7_c_int64_t, 0.0_dp, rho, sigma_ext)
+    if (rho /= 0.0_dp .or. sigma_ext /= 0.0_dp) erro = erro + 1.0_dp
+    do i = 1, 40
+      h = zb + (zt - zb) * real(i, dp) / 41.0_dp
+      call densidade_nuvem(genero, real(i, dp) * 0.37_dp, h, &
+                           real(i, dp) * (-0.53_dp), 7_c_int64_t, 0.0_dp, &
+                           rho, sigma_ext)
+      if (rho < 0.0_dp .or. rho > 1.0_dp .or. rho /= rho) erro = erro + 1.0_dp
+      if (abs(sigma_ext - sigma * rho) > 1.0e-12_dp) erro = erro + 1.0_dp
+    end do
+  end do
+  call checar("10 generos: tabela, perfil e densidade, violacoes", erro, 0.0_dp)
+  call genero_info(9, zb, zt, sigma, cobertura, escala, ruido, perfil)
+  erro = abs(zb - 1.0_dp) + abs(zt - 2.5_dp) + abs(sigma - 40.0_dp) + &
+         abs(cobertura - 0.35_dp)
+  call checar("cumulus confere com a tabela", erro, 1.0e-12_dp)
+  call genero_info(10, zb, zt, sigma, cobertura, escala, ruido, perfil)
+  erro = abs(zb - 1.0_dp) + abs(zt - 12.0_dp) + abs(sigma - 60.0_dp)
+  call checar("cumulonimbus confere com a tabela", erro, 1.0e-12_dp)
+
+  ! 16. Convergencia da integracao do ceu sem nuvem com N de passos,
+  ! referencia N=256 na mesma direcao e sol dos especialistas.
+  d = [cos(0.35_dp) * cos(0.7_dp), sin(0.35_dp), cos(0.35_dp) * sin(0.7_dp)]
+  sol = [cos(0.35_dp) * cos(0.7_dp), sin(0.35_dp), cos(0.35_dp) * sin(0.7_dp)]
+  d = [cos(0.20_dp) * cos(0.2_dp), sin(0.20_dp), cos(0.20_dp) * sin(0.2_dp)]
+  call radiancia_ceu(d, sol, 0, 7_c_int64_t, 0.0_dp, 256, 1, rad_ref)
+  write(*,'(a)') "  convergencia ceu sem nuvem, erro relativo contra N=256:"
+  erro_ant = 0.0_dp
+  do j = 1, 5
+    passos = 8 * 2**(j - 1)
+    call radiancia_ceu(d, sol, 0, 7_c_int64_t, 0.0_dp, passos, 1, rad)
+    erro = maxval(abs(rad - rad_ref) / max(rad_ref, 1.0e-12_dp))
+    write(*,'(a,i4,a,es14.6)') "    N=", passos, " erro=", erro
+    if (passos == 32) erro_ant = erro
+  end do
+  call checar("ceu N=32 contra N=256, erro relativo", erro_ant, 2.0e-2_dp)
+
+  ! 17. Convergencia da integracao da nuvem, cumulus, referencia 128.
+  call radiancia_ceu(d, sol, 9, 7_c_int64_t, 0.0_dp, 32, 128, rad_ref)
+  write(*,'(a)') "  convergencia nuvem cumulus, erro relativo contra 128 passos:"
+  erro_ant = 0.0_dp
+  do j = 1, 5
+    passos = 8 * 2**(j - 1)
+    if (j == 5) passos = 48
+    call radiancia_ceu(d, sol, 9, 7_c_int64_t, 0.0_dp, 32, passos, rad)
+    erro = maxval(abs(rad - rad_ref) / max(rad_ref, 1.0e-12_dp))
+    write(*,'(a,i4,a,es14.6)') "    passos=", passos, " erro=", erro
+    if (passos == 48) erro_ant = erro
+  end do
+  call checar("nuvem 48 passos contra 128, erro relativo", erro_ant, 5.0e-2_dp)
+
+  ! 18. Ceu fisico: zenite azul, por do sol avermelha a razao R/B.
+  d = [0.0_dp, 1.0_dp, 0.0_dp]
+  sol = [cos(0.9_dp), sin(0.9_dp), 0.0_dp]
+  call radiancia_ceu(d, sol, 0, 7_c_int64_t, 0.0_dp, 32, 1, rad)
+  write(*,'(a,3es14.6)') "  radiancia zenite fisico RGB: ", rad
+  erro = 0.0_dp
+  if (.not. (rad(3) > rad(2) .and. rad(2) > rad(1))) erro = 1.0_dp
+  call checar("zenite fisico azul maior que verde maior que vermelho", erro, 0.0_dp)
+  block
+    real(dp) :: razao_dia, razao_sol
+    razao_dia = rad(1) / rad(3)
+    d = [cos(0.02_dp), sin(0.02_dp), 0.0_dp]
+    sol = [cos(0.05_dp), sin(0.05_dp), 0.0_dp]
+    call radiancia_ceu(d, sol, 0, 7_c_int64_t, 0.0_dp, 32, 1, rad)
+    write(*,'(a,3es14.6)') "  radiancia por do sol fisico RGB: ", rad
+    razao_sol = rad(1) / max(rad(3), 1.0e-12_dp)
+    erro = 0.0_dp
+    if (any(rad < 0.0_dp) .or. any(rad /= rad)) erro = 1.0_dp
+    if (razao_sol <= razao_dia) erro = erro + 1.0_dp
+    write(*,'(a,f10.4,a,f10.4)') "  razao R/B dia ", razao_dia, " por do sol ", razao_sol
+  end block
+  call checar("por do sol finito e mais vermelho que o dia", erro, 0.0_dp)
 
   if (falhas == 0) then
     write(*,'(a)') "validacao: tudo passou"

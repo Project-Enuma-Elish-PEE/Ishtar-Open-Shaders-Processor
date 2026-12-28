@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 extern "C" {
     fn ishtar_versao() -> c_int;
-    fn ishtar_gerar(
+    fn ishtar_gerar_nuvem(
         tipo: c_int,
         semente: i64,
         largura: c_int,
@@ -21,6 +21,7 @@ extern "C" {
         tempo: c_float,
         sol_elev: c_float,
         sol_azim: c_float,
+        genero: c_int,
         saida: *mut c_void,
     ) -> c_int;
 }
@@ -54,6 +55,75 @@ impl Tipo {
     }
 }
 
+/// Genero de nuvem do ceu fisico, na ordem da tabela dos especialistas
+/// consultados por Mateus. `SemNuvem` e so a atmosfera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum GeneroNuvem {
+    SemNuvem = 0,
+    Cirrus = 1,
+    Cirrocumulus = 2,
+    Cirrostratus = 3,
+    Altocumulus = 4,
+    Altostratus = 5,
+    Nimbostratus = 6,
+    Stratocumulus = 7,
+    Stratus = 8,
+    Cumulus = 9,
+    Cumulonimbus = 10,
+}
+
+impl GeneroNuvem {
+    pub fn nome(self) -> &'static str {
+        match self {
+            GeneroNuvem::SemNuvem => "sem-nuvem",
+            GeneroNuvem::Cirrus => "cirrus",
+            GeneroNuvem::Cirrocumulus => "cirrocumulus",
+            GeneroNuvem::Cirrostratus => "cirrostratus",
+            GeneroNuvem::Altocumulus => "altocumulus",
+            GeneroNuvem::Altostratus => "altostratus",
+            GeneroNuvem::Nimbostratus => "nimbostratus",
+            GeneroNuvem::Stratocumulus => "stratocumulus",
+            GeneroNuvem::Stratus => "stratus",
+            GeneroNuvem::Cumulus => "cumulus",
+            GeneroNuvem::Cumulonimbus => "cumulonimbus",
+        }
+    }
+    pub fn de_nome(nome: &str) -> Option<GeneroNuvem> {
+        GeneroNuvem::todos().into_iter().find(|g| g.nome() == nome)
+    }
+    pub fn todos() -> [GeneroNuvem; 11] {
+        [
+            GeneroNuvem::SemNuvem,
+            GeneroNuvem::Cirrus,
+            GeneroNuvem::Cirrocumulus,
+            GeneroNuvem::Cirrostratus,
+            GeneroNuvem::Altocumulus,
+            GeneroNuvem::Altostratus,
+            GeneroNuvem::Nimbostratus,
+            GeneroNuvem::Stratocumulus,
+            GeneroNuvem::Stratus,
+            GeneroNuvem::Cumulus,
+            GeneroNuvem::Cumulonimbus,
+        ]
+    }
+    /// Os 10 generos da tabela, sem o `SemNuvem`.
+    pub fn generos() -> [GeneroNuvem; 10] {
+        [
+            GeneroNuvem::Cirrus,
+            GeneroNuvem::Cirrocumulus,
+            GeneroNuvem::Cirrostratus,
+            GeneroNuvem::Altocumulus,
+            GeneroNuvem::Altostratus,
+            GeneroNuvem::Nimbostratus,
+            GeneroNuvem::Stratocumulus,
+            GeneroNuvem::Stratus,
+            GeneroNuvem::Cumulus,
+            GeneroNuvem::Cumulonimbus,
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Pedido {
     pub tipo: Tipo,
@@ -63,6 +133,7 @@ pub struct Pedido {
     pub tempo: f32,
     pub sol_elev: f32,
     pub sol_azim: f32,
+    pub genero_nuvem: GeneroNuvem,
 }
 
 impl Pedido {
@@ -75,6 +146,7 @@ impl Pedido {
             tempo: 0.0,
             sol_elev: 0.9,
             sol_azim: 0.7,
+            genero_nuvem: GeneroNuvem::Cumulus,
         }
     }
     fn chave(&self) -> Chave {
@@ -86,6 +158,7 @@ impl Pedido {
             tempo: self.tempo.to_bits(),
             sol_elev: self.sol_elev.to_bits(),
             sol_azim: self.sol_azim.to_bits(),
+            genero_nuvem: self.genero_nuvem,
         }
     }
 }
@@ -99,6 +172,7 @@ struct Chave {
     tempo: u32,
     sol_elev: u32,
     sol_azim: u32,
+    genero_nuvem: GeneroNuvem,
 }
 
 #[derive(Clone, Debug)]
@@ -112,13 +186,14 @@ pub struct Textura {
 impl Textura {
     /// Serializa para transmitir: cabecalho little-endian no espirito do
     /// protocolo v1 do Temenanki, depois o payload RGBA cru.
-    /// Formato: "ISHT" | versao u16 | tipo u8 | reservado u8 |
+    /// Formato v3: "ISHT" | versao u16 | tipo u8 | comprimido u8 |
     /// largura u32 | altura u32 | semente i64 | tempo f32 | sol_elev f32 |
-    /// sol_azim f32 | tamanho_payload u32 | fnv1a64 u64 | payload.
+    /// sol_azim f32 | tamanho_payload u32 | fnv1a64 u64 |
+    /// genero_nuvem i32 | payload. Cabecalho de 52 bytes.
     pub fn serializar(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(48 + self.rgba.len());
+        let mut out = Vec::with_capacity(52 + self.rgba.len());
         out.extend_from_slice(b"ISHT");
-        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
         out.push(self.pedido.tipo as u8);
         out.push(0);
         out.extend_from_slice(&self.pedido.largura.to_le_bytes());
@@ -129,6 +204,7 @@ impl Textura {
         out.extend_from_slice(&self.pedido.sol_azim.to_le_bytes());
         out.extend_from_slice(&(self.rgba.len() as u32).to_le_bytes());
         out.extend_from_slice(&fnv1a64(&self.rgba).to_le_bytes());
+        out.extend_from_slice(&(self.pedido.genero_nuvem as i32).to_le_bytes());
         out.extend_from_slice(&self.rgba);
         out
     }
@@ -154,7 +230,7 @@ pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
     let inicio = Instant::now();
     let mut rgba = vec![0u8; (pedido.largura as usize) * (pedido.altura as usize) * 4];
     let status = unsafe {
-        ishtar_gerar(
+        ishtar_gerar_nuvem(
             pedido.tipo as c_int,
             pedido.semente,
             pedido.largura as c_int,
@@ -162,6 +238,7 @@ pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
             pedido.tempo,
             pedido.sol_elev,
             pedido.sol_azim,
+            pedido.genero_nuvem as c_int,
             rgba.as_mut_ptr() as *mut c_void,
         )
     };
@@ -173,6 +250,7 @@ pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
         }),
         1 => Err("nucleo Fortran recusou a dimensao".to_string()),
         2 => Err("nucleo Fortran nao conhece o tipo".to_string()),
+        3 => Err("nucleo Fortran nao conhece o genero de nuvem".to_string()),
         outro => Err(format!("nucleo Fortran retornou status {outro}")),
     }
 }
@@ -396,6 +474,7 @@ pub fn gerar_campos(
             tempo: 0.0,
             sol_elev,
             sol_azim,
+            genero_nuvem: GeneroNuvem::SemNuvem,
         },
         rgba,
         tempo_geracao: inicio.elapsed(),
@@ -491,16 +570,16 @@ pub fn desenhar_arvores(mut base: Textura, marcas: &[MarcaArvore], atenuar_fundo
 }
 
 impl Textura {
-    /// Pacote com payload comprimido: mesmo cabecalho de 48 bytes, byte
-    /// reservado igual a 1, hash do payload original e payload no
+    /// Pacote com payload comprimido: mesmo cabecalho v3 de 52 bytes,
+    /// byte comprimido igual a 1, hash do payload original e payload no
     /// formato filtro por linha mais LZ77 descrito em `comprimir`.
     /// Cache e transmissao continuam exatos: a compressao e sem perda
     /// e a ida e volta e conferida no smoke.
     pub fn serializar_comprimido(&self) -> Vec<u8> {
         let comprimido = comprimir(&self.rgba, self.pedido.largura as usize);
-        let mut out = Vec::with_capacity(48 + comprimido.len());
+        let mut out = Vec::with_capacity(52 + comprimido.len());
         out.extend_from_slice(b"ISHT");
-        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
         out.push(self.pedido.tipo as u8);
         out.push(1);
         out.extend_from_slice(&self.pedido.largura.to_le_bytes());
@@ -511,6 +590,7 @@ impl Textura {
         out.extend_from_slice(&self.pedido.sol_azim.to_le_bytes());
         out.extend_from_slice(&(comprimido.len() as u32).to_le_bytes());
         out.extend_from_slice(&fnv1a64(&self.rgba).to_le_bytes());
+        out.extend_from_slice(&(self.pedido.genero_nuvem as i32).to_le_bytes());
         out.extend_from_slice(&comprimido);
         out
     }

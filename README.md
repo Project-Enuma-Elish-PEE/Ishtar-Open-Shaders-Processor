@@ -9,7 +9,7 @@ Ishtar so mostra. Textura, iluminacao, agua, ceu e a apresentacao das
 arvores geradas pelo Enki sao da Ishtar. Espalhamento de arvores nao e
 da Ishtar.
 
-Iteracao 2 cientifica, versao 0.2.0. Base auditavel para Mateus completar
+Iteracao 3 cientifica, versao 0.3.0, ceu fisico completo com ozonio e nuvem volumetrica dos 10 generos, calculos trazidos por Mateus de especialistas consultados por ele, sem identificacao. Base auditavel para Mateus completar
 e para a Haruna revisar e mudar. Nao e nivel Haruna e nao promete ser.
 Formulas, fontes, aproximacoes e escolhas artisticas em
 [docs/CIENCIAS.md](docs/CIENCIAS.md).
@@ -28,8 +28,10 @@ da mesma C ABI, nao verificado: a maquina de medicao nao tem GPU.
 
 - `fortran/ishtar.f90`: nucleo Fortran em precisao dupla `real64`.
   Processamento de tipo, ceu, iluminacao e agua, com gradiente analitico
-  de ruido, fBm, altura e ondas. C ABI com `bind(C)`: `ishtar_versao()`,
-  `ishtar_gerar(...)` e `ishtar_gerar_campos(...)`, saida RGBA8.
+  de ruido, fBm, altura e ondas. C ABI com `bind(C)`: `ishtar_versao()`
+  igual a 3, `ishtar_gerar_nuvem(...)` com genero de nuvem,
+  `ishtar_gerar(...)` de compatibilidade com cumulus e
+  `ishtar_gerar_campos(...)`, saida RGBA8.
 - `fortran/validacao.f90` e `validar.sh`: suite de confirmacao matematica
   rerodavel, mais o smoke do mecanismo.
 - `src/lib.rs`: mecanismo Rust. Fila, cache por chave completa, chamada
@@ -37,16 +39,17 @@ da mesma C ABI, nao verificado: a maquina de medicao nao tem GPU.
   adaptador dos campos do Enki e apresentacao das arvores que o Enki
   gerou, sem logica de espalhamento.
 - `src/main.rs`: comandos `gerar` (um pedido com tipo, seed, tamanho,
-  tempo e sol, com linhas PROGRESS como o motor do Enki), `tipos` e
-  `params` para a interface montar combo e aba Avancado, mais
-  `amostras`, `smoke` e `bench`. Faixas conferidas no binario tambem,
+  tempo, sol e `--genero` de nuvem, com linhas PROGRESS como o motor
+  do Enki), `tipos`, `generos` e `params` para a interface montar
+  combos e aba Avancado, mais `amostras` com os 10 generos, `smoke` e
+  `bench`. Faixas conferidas no binario tambem,
   interface nao e fronteira de confianca.
 - `java/IshtarPreview.java`: interface de gerador Swing sem
   dependencias, Java 17 ou maior, no padrao do launcher do Enki,
   porque a Ishtar e um gerador como o Enki: toolbar com Gerar, Gerar
   amostras, Bench, Parar e Salvar config, configuracoes a esquerda
-  com secoes (tipo, seed aleatoria, tamanho, tempo da agua com
-  animacao, elevacao e azimute do sol), campos que o tipo nao usa
+  com secoes (tipo, seed aleatoria, tamanho, tempo com
+  animacao, elevacao e azimute do sol, genero de nuvem do ceu), campos que o tipo nao usa
   desabilitados ao vivo, preview ao vivo ao mudar parametro, abas
   Gerador, Amostras e Avancado, tabela de amostras com filtro,
   selecao, apagar com confirmacao e limpar antigos, console com
@@ -60,9 +63,13 @@ da mesma C ABI, nao verificado: a maquina de medicao nao tem GPU.
 - `tipo`: classifica por altura, umidade e inclinacao analitica de campo
   procedural proprio, ou direto dos campos reais do Enki com
   `gerar_campos`.
-- `ceu`: espalhamento simples Rayleigh e Mie com coeficientes de
-  Bruneton e Neyret 2008 e Hillaire 2020, massa de ar de Kasten e Young
-  1989, disco solar e nuvem fBm artistica.
+- `ceu`: atmosfera esferica de 6360 a 6420 km com espalhamento simples
+  Rayleigh e Mie, ozonio triangular com pico em 25 km, sombra da Terra
+  e nuvem volumetrica por genero, os 10 tipos selecionaveis mais
+  sem-nuvem, com Worley3D, perfis plano, cumulo e Cb e fase
+  Henyey-Greenstein dupla. Calculos trazidos por Mateus de
+  especialistas consultados por ele, formulas e tabela em
+  docs/CIENCIAS.md.
 - `agua`: 20 ondas de gravidade com dispersao `omega^2 = g k tanh(k h)`,
   gradiente analitico, Fresnel de Schlick com `n = 1,333` e especular
   GGX.
@@ -115,20 +122,21 @@ textura e arvores no 3D e o EET, em etapa propria.
 
 ## Pacote de transmissao
 
-Cabecalho little-endian de 48 bytes mais payload, no espirito do
+Cabecalho little-endian de 52 bytes mais payload, versao 3 com genero de nuvem, no espirito do
 protocolo binario v1 do Temenanki:
 
 ```
 "ISHT" | versao u16 | tipo u8 | comprimido u8 | largura u32 | altura u32 |
 semente i64 | tempo f32 | sol_elev f32 | sol_azim f32 |
-tamanho_payload u32 | fnv1a64 do payload original u64 | payload
+tamanho_payload u32 | fnv1a64 do payload original u64 |
+genero_nuvem i32 | payload
 ```
 
 Payload cru e RGBA8. Payload comprimido, byte `comprimido` igual a 1, e
 filtro Sub ou Up por linha mais LZ77, sem perda, com ida e volta exata
 conferida no smoke. Em 512x512 o pacote cru tem 1.048.624 bytes e o
-comprimido fica entre 241.860 bytes no ceu e 740.287 bytes na
-iluminacao, medido abaixo.
+comprimido do ceu cumulus em 512x256 fica em 108.346 bytes, medido
+abaixo.
 
 ## Como pluga no Temenanki-Server
 
@@ -193,7 +201,28 @@ Saida de `./validar.sh` nesta maquina, tudo passou:
 - Tile do fBm fecha com diferenca 0, tile da agua com 4,62e-15 m.
 - Radiancia do ceu finita e nao negativa, azul maior que verde maior que
   vermelho com sol alto.
-- Smoke com 42 checagens: quatro geradores, determinismo pratico por
+- Densidades: solo rhoR igual rhoM igual 1 e rhoO 0, rhoR em 8 km igual
+  exp(-1), ozonio pico 1 em 25 km e 0 em 40 km, erros 0.
+- Integral da fase Henyey-Greenstein g igual 0,8 erro 1,44e-15, fase da
+  nuvem erro 5,00e-15.
+- Tau vertical RGB 0,0662, 0,1467 e 0,2760 contra integral analitica,
+  erro relativo maximo 1,04e-6.
+- Tabela de transmitancia contra integral direta, erro maximo 3,37e-3
+  relativo no dominio de uso, tolerancia 5e-3.
+- Sombra da Terra dia e noite, 10 generos com tabela, perfil zero nas
+  bordas e positivo no meio, densidade zero fora da camada e entre 0 e
+  1 dentro, violacoes 0.
+- Convergencia do ceu sem nuvem contra N igual 256: N igual 32 erro
+  relativo 9,60e-3. Nuvem cumulus contra 128 passos: 48 passos erro
+  2,49e-3, 32 passos erro 5,08e-2 numa direcao, amostragem de ruido nao
+  monotona.
+- Zenite fisico RGB 0,0828, 0,1704 e 0,3592, azul maior que verde maior
+  que vermelho. Por do sol fisico RGB 3,994, 1,513 e 0,222, razao R/B
+  de 0,2304 de dia para 17,95 no por do sol.
+- Smoke gera os 11 ceus, sem-nuvem mais 10 generos, 11 buffers
+  distintos, genero conferido no pacote v3. Amostras dos 10 generos em
+  512x256 geradas e olhadas uma a uma.
+- Smoke com 66 checagens: quatro geradores, determinismo pratico por
   semente, cache, pacote, compressao ida e volta exata nos quatro,
   campos do Enki sinteticos com resposta conhecida, apresentacao das
   arvores do Enki com marcas sinteticas (pixels mudam, cor por especie
@@ -228,6 +257,34 @@ Pacote comprimido em 512x512, com tempo de compressao medido:
 | tipo | 1.048.624 | 571.817 | 54,5% | 23,01 ms |
 | iluminacao | 1.048.624 | 740.287 | 70,6% | 27,43 ms |
 
+Ceu fisico da iteracao 3, 512x256, um thread, mediana de 3 no bench
+com a tabela de transmitancia ja montada no processo. Antes, ceu da
+iteracao 2 no mesmo tamanho: 35,86 ms. A tabela monta uma vez por
+processo, no servidor ela amortiza entre pedidos e o cache segura
+repeticao.
+
+| ceu | depois |
+| --- | --- |
+| sem-nuvem | 168,28 ms |
+| cirrus | 375,03 ms |
+| cirrocumulus | 1.168,05 ms |
+| cirrostratus | 711,09 ms |
+| altocumulus | 1.240,32 ms |
+| altostratus | 831,47 ms |
+| nimbostratus | 280,70 ms |
+| stratocumulus | 1.689,46 ms |
+| stratus | 705,88 ms |
+| cumulus | 688,87 ms |
+| cumulonimbus | 669,61 ms |
+
+Custo honesto: panorama fisico com nuvem volumetrica custa de 5 a 47
+vezes o ceu antigo neste tamanho, e no processador de Mateus cerca do
+dobro disso em single-core. E geracao server-side com cache, nao por
+quadro. Otimizacoes sem mudar formula: tabela de transmitancia,
+transmitancia da vista acumulada na marcha, passos por genero e
+quadratura de Simpson no tau ate o Sol, declarados em
+docs/CIENCIAS.md.
+
 OpenMP por linhas esta ligado e o resultado nao muda com o numero de
 threads no teste feito. O ganho paralelo nesta VM e ruidoso por cota de
 CPU compartilhada, entao nenhum speedup paralelo e prometido aqui. Meça
@@ -237,16 +294,24 @@ no servidor com `OMP_NUM_THREADS` variando.
 
 - Base auditavel, nao nivel Haruna. Ela provavelmente vai mudar limiares
   de bioma, espectro de ondas, exposicao e talvez o ceu inteiro.
-- Ceu sem espalhamento multiplo e sem ozonio, aproximacao declarada em
-  `docs/CIENCIAS.md`.
+- Ceu com espalhamento simples e ozonio, sem espalhamento multiplo da
+  atmosfera. Adaptacoes de implementacao declaradas em
+  `docs/CIENCIAS.md`: panorama equiretangular, tabela de
+  transmitancia com erro medido, passos por genero, Simpson no tau do
+  Sol, deriva da nuvem e realizacao do ruido.
+- Cumulus e cumulonimbus mostram faixas horizontais suaves nas
+  amostras, efeito da coordenada vertical do ruido com a tabela dada.
+  Cirrus sai bem fino, quase so perto do Sol. Nimbostratus fecha o ceu
+  quase uniforme, esperado do genero. Auditoria dos especialistas
+  deveria olhar primeiro tabela de transmitancia, passos por genero e
+  quadratura do tau ate o Sol.
 - GPU desenhada e nao verificada, sem hardware nesta maquina.
 - Compressao propria simples, pior que PNG ou zstd de verdade. Serve
   para o pacote nao viajar cru enquanto o formato final nao fecha.
-- Interface de gerador conferida headless gerando os quatro tipos
-  pelo comando `gerar`, 256x256, ceu em 16,07 ms, agua em 9,28 ms,
-  iluminacao em 8,75 ms e tipo em 7,60 ms, PNGs lidos e olhados.
-  Janela Swing nao foi
-  aberta na maquina de medicao, que nao tem display.
+- Interface de gerador compilada com JDK 27 e conferida headless
+  gerando os quatro tipos pelo comando `gerar`, ceu com genero
+  cumulus. Janela Swing nao foi aberta na maquina de medicao, que nao
+  tem display.
 - Campos do Enki conferidos com grade sintetica de resposta conhecida,
   nao com um `World` real gerado pelo Enki.
 - Apresentacao de arvores conferida com marcas sinteticas no smoke,

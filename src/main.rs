@@ -1,6 +1,6 @@
 use ishtar::{
     comprimir, cor_copa, descomprimir, desenhar_arvores, escrever_png, fnv1a64, gerar,
-    gerar_campos, versao_nucleo, CamposEnki, MarcaArvore, Mecanismo, Pedido, Tipo,
+    gerar_campos, versao_nucleo, CamposEnki, GeneroNuvem, MarcaArvore, Mecanismo, Pedido, Tipo,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -17,12 +17,21 @@ fn amostras() -> Vec<Pedido> {
     let mut iluminacao = Pedido::novo(Tipo::Iluminacao, 7, 512, 512);
     iluminacao.sol_elev = 0.55;
     iluminacao.sol_azim = 0.8;
-    vec![ceu, por_do_sol, agua, tipo, iluminacao]
+    let mut lista = vec![ceu, por_do_sol, agua, tipo, iluminacao];
+    for genero in GeneroNuvem::generos() {
+        let mut pedido = Pedido::novo(Tipo::Ceu, 7, 512, 256);
+        pedido.sol_elev = 0.35;
+        pedido.sol_azim = 0.7;
+        pedido.genero_nuvem = genero;
+        lista.push(pedido);
+    }
+    lista
 }
 
 fn nome_amostra(p: &Pedido, indice: usize) -> String {
     match (p.tipo, indice) {
         (Tipo::Ceu, 1) => "ceu-por-do-sol.png".to_string(),
+        (Tipo::Ceu, i) if i >= 5 => format!("ceu-{}.png", p.genero_nuvem.nome()),
         _ => format!("{}.png", p.tipo.nome()),
     }
 }
@@ -85,7 +94,7 @@ fn comando_smoke() -> i32 {
         }
     };
 
-    checar("versao do nucleo Fortran e 2", versao_nucleo() == 2);
+    checar("versao do nucleo Fortran e 3", versao_nucleo() == 3);
 
     for tipo in [Tipo::Ceu, Tipo::Agua, Tipo::Iluminacao, Tipo::Classificacao] {
         let pedido = Pedido::novo(tipo, 42, 128, 128);
@@ -134,17 +143,17 @@ fn comando_smoke() -> i32 {
         mecanismo.acertos == 1 && mecanismo.faltas == 2 && mecanismo.itens_cache() == 2,
     );
 
-    // Serializacao: cabecalho de 48 bytes mais payload, hash confere.
+    // Serializacao: cabecalho v3 de 52 bytes mais payload, hash confere.
     let pacote = a.serializar();
     checar(
         "pacote tem cabecalho mais payload",
-        pacote.len() == 48 + a.rgba.len() && &pacote[0..4] == b"ISHT",
+        pacote.len() == 52 + a.rgba.len() && &pacote[0..4] == b"ISHT",
     );
     let hash_pacote = u64::from_le_bytes(pacote[40..48].try_into().unwrap());
     checar("hash do pacote confere", hash_pacote == fnv1a64(&a.rgba));
     checar(
         "payload do pacote e o buffer",
-        &pacote[48..] == a.rgba.as_slice(),
+        &pacote[52..] == a.rgba.as_slice(),
     );
 
     // Compressao sem perda: ida e volta exata nos quatro geradores.
@@ -296,6 +305,42 @@ fn comando_smoke() -> i32 {
         );
     }
 
+    // Os 10 generos de nuvem mais sem nuvem: buffers distintos,
+    // nenhum chapado, genero no cabecalho do pacote.
+    {
+        let mut hashes = std::collections::HashSet::new();
+        for genero in GeneroNuvem::todos() {
+            let mut pedido = Pedido::novo(Tipo::Ceu, 7, 128, 64);
+            pedido.sol_elev = 0.35;
+            pedido.sol_azim = 0.7;
+            pedido.genero_nuvem = genero;
+            let t = gerar(pedido).unwrap();
+            let cores: std::collections::HashSet<&[u8]> =
+                t.rgba.chunks_exact(4).collect();
+            checar(
+                &format!(
+                    "ceu {} nao e chapado ({} cores)",
+                    genero.nome(),
+                    cores.len()
+                ),
+                cores.len() > if genero == GeneroNuvem::Nimbostratus { 8 } else { 50 }
+                    && t.rgba.chunks_exact(4).all(|px| px[3] == 255),
+            );
+            hashes.insert(fnv1a64(&t.rgba));
+            let pacote = t.serializar();
+            let genero_pacote =
+                i32::from_le_bytes(pacote[48..52].try_into().unwrap());
+            checar(
+                &format!("ceu {} genero no pacote confere", genero.nome()),
+                genero_pacote == genero as i32,
+            );
+        }
+        checar(
+            "onze ceus, onze buffers distintos",
+            hashes.len() == GeneroNuvem::todos().len(),
+        );
+    }
+
     // Erros limpos.
     checar(
         "dimensao zero e erro, nao crash",
@@ -337,11 +382,31 @@ fn comando_bench() -> i32 {
                 tempos[0],
                 tempos[4],
                 pacote_len,
-                48 + comp.len(),
-                100.0 * (48 + comp.len()) as f64 / pacote_len as f64,
+                52 + comp.len(),
+                100.0 * (52 + comp.len()) as f64 / pacote_len as f64,
                 tempo_c
             );
         }
+    }
+    for genero in GeneroNuvem::todos() {
+        let mut tempos = Vec::new();
+        for repeticao in 0..3 {
+            let mut pedido = Pedido::novo(Tipo::Ceu, 1000 + repeticao, 512, 256);
+            pedido.sol_elev = 0.35;
+            pedido.sol_azim = 0.7;
+            pedido.genero_nuvem = genero;
+            let inicio = Instant::now();
+            let _ = gerar(pedido).unwrap();
+            tempos.push(inicio.elapsed().as_secs_f64() * 1000.0);
+        }
+        tempos.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "ceu {} 512x256 mediana {:.2} ms min {:.2} ms max {:.2} ms",
+            genero.nome(),
+            tempos[1],
+            tempos[0],
+            tempos[2]
+        );
     }
     0
 }
@@ -373,6 +438,13 @@ fn comando_gerar(args: &[String]) -> i32 {
             "--tempo" => pedido.tempo = num(&v),
             "--sol-elev" => pedido.sol_elev = num(&v),
             "--sol-azim" => pedido.sol_azim = num(&v),
+            "--genero" => match GeneroNuvem::de_nome(&v) {
+                Some(g) => pedido.genero_nuvem = g,
+                None => {
+                    eprintln!("genero desconhecido {v} (sem-nuvem|cirrus|cirrocumulus|cirrostratus|altocumulus|altostratus|nimbostratus|stratocumulus|stratus|cumulus|cumulonimbus)");
+                    return 2;
+                }
+            },
             "--out" => out = PathBuf::from(&v),
             outro => {
                 eprintln!("opcao desconhecida {outro}");
@@ -427,7 +499,7 @@ fn comando_gerar(args: &[String]) -> i32 {
     let comprimido = textura.serializar_comprimido();
     println!("PROGRESS 1.00 pronto");
     println!(
-        "{} {}x{} semente {} tempo {:.2} sol {:.2}/{:.2} geracao {:.2} ms pacote {} bytes comprimido {} bytes hash {:016x}",
+        "{} {}x{} semente {} tempo {:.2} sol {:.2}/{:.2} genero {} geracao {:.2} ms pacote {} bytes comprimido {} bytes hash {:016x}",
         out.display(),
         textura.pedido.largura,
         textura.pedido.altura,
@@ -435,6 +507,7 @@ fn comando_gerar(args: &[String]) -> i32 {
         textura.pedido.tempo,
         textura.pedido.sol_elev,
         textura.pedido.sol_azim,
+        textura.pedido.genero_nuvem.nome(),
         textura.tempo_geracao.as_secs_f64() * 1000.0,
         pacote.len(),
         comprimido.len(),
@@ -447,10 +520,31 @@ fn comando_gerar(args: &[String]) -> i32 {
 /// `enki species` monta o da aba Natureza: nome|descricao.
 fn comando_tipos() -> i32 {
     for (nome, desc) in [
-        ("ceu", "Ceu: espalhamento Rayleigh e Mie com disco solar"),
+        ("ceu", "Ceu: atmosfera esferica, ozonio e nuvem volumetrica por genero"),
         ("agua", "Agua: ondas com dispersao, Fresnel e especular GGX"),
         ("iluminacao", "Iluminacao: tipo com BRDF difusa de Lambert"),
         ("tipo", "Tipo: classificacao procedural de bioma"),
+    ] {
+        println!("{nome}|{desc}");
+    }
+    0
+}
+
+/// Lista os generos de nuvem para a interface montar o combo:
+/// nome|descricao.
+fn comando_generos() -> i32 {
+    for (nome, desc) in [
+        ("sem-nuvem", "Sem nuvem: so a atmosfera"),
+        ("cirrus", "Cirrus: 8 a 9 km, fino e fibroso"),
+        ("cirrocumulus", "Cirrocumulus: 7 a 7,3 km, graos altos"),
+        ("cirrostratus", "Cirrostratus: 7 a 9 km, veu alto"),
+        ("altocumulus", "Altocumulus: 4 a 4,4 km, carneirinhos"),
+        ("altostratus", "Altostratus: 3 a 5 km, camada media"),
+        ("nimbostratus", "Nimbostratus: 1 a 4 km, chuva continua"),
+        ("stratocumulus", "Stratocumulus: 1 a 1,5 km, rolos baixos"),
+        ("stratus", "Stratus: 0,3 a 0,7 km, nevoeiro em camada"),
+        ("cumulus", "Cumulus: 1 a 2,5 km, nuvens de bom tempo"),
+        ("cumulonimbus", "Cumulonimbus: 1 a 12 km, torre de tempestade"),
     ] {
         println!("{nome}|{desc}");
     }
@@ -467,6 +561,7 @@ fn comando_params() -> i32 {
         "agua|tempo|decimal|0.0",
         "sol|sol_elev|decimal|0.9",
         "sol|sol_azim|decimal|0.7",
+        "nuvem|genero|texto|cumulus",
     ] {
         println!("{linha}");
     }
@@ -479,12 +574,13 @@ fn main() {
         Some("amostras") => comando_amostras(args.get(2).map(|s| s.as_str()).unwrap_or("amostras")),
         Some("gerar") => comando_gerar(&args[2..]),
         Some("tipos") => comando_tipos(),
+        Some("generos") => comando_generos(),
         Some("params") => comando_params(),
         Some("smoke") => comando_smoke(),
         Some("bench") => comando_bench(),
         _ => {
-            eprintln!("uso: ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R] [--sol-azim R] [--out saida.png]");
-            eprintln!("     ishtar amostras [dir] | tipos | params | smoke | bench");
+            eprintln!("uso: ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R]  [--sol-azim R] [--genero nome] [--out saida.png]");
+            eprintln!("     ishtar amostras [dir] | tipos | generos | params | smoke | bench");
             2
         }
     };

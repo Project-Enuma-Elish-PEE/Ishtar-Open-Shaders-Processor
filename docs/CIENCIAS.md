@@ -1,4 +1,4 @@
-# Ishtar, notas de ciencia da iteracao 2
+# Ishtar, notas de ciencia da iteracao 3
 
 Base auditavel para Mateus completar e para a Haruna revisar e mudar.
 Nao e nivel Haruna e nao promete ser. Cada constante fisica tem origem
@@ -36,8 +36,7 @@ fronteira quando houver hardware para medir.
 ## Precisao e derivadas
 
 Tudo em `real64` no nucleo. A ABI continua recebendo `f32` de tempo e
-sol por compatibilidade e converte na entrada. Hash de ruido usa 53
-bits, exatos em `real64`.
+sol por compatibilidade e converte na entrada. Hash de ruido 2D usa 53 bits, exatos em `real64`. O ruido 3D da nuvem usa hash inteiro de 32 bits com overflow definido por `-fwrapv`, escolha de desempenho declarada.
 
 Interpolacao quintica de Perlin, C2 nas bordas da celula:
 
@@ -58,35 +57,114 @@ Correcao de escala achada pela validacao: o fBm antigo amostava uma
 celula so do periodo declarado e nao fechava tile. Agora o periodo e
 o numero de ciclos no dominio e o fechamento e exato no teste.
 
-## Ceu
+## Ceu fisico e nuvem volumetrica
 
-Espalhamento simples Rayleigh mais Mie, forma fechada com massa de ar:
+Origem: calculos trazidos por Mateus de especialistas consultados por
+ele, sem identificacao, incorporados na iteracao 3. As formulas abaixo
+sao as deles. Adaptacoes de implementacao estao declaradas no fim da
+secao, para auditoria.
+
+Geometria esferica, distancias em km:
 
 ```
-P_R(mu) = 3/(16 pi) (1 + mu^2)
-P_M(mu) = 3/(8 pi) (1-g^2)/(2+g^2) (1+mu^2)/(1+g^2-2g mu)^(3/2)
-AM(z) = 1 / (cos z + 0,50572 (96,07995 - z_graus)^(-1,6364))
-tau = (beta_R H_R + beta_M_ext H_M) AM
-L = fonte (1 - exp(-(tau_vista + tau_sol))) exp(-tau_sol/2)
-fonte = (beta_R H_R P_R + beta_M_esp H_M P_M) / (beta_R H_R + beta_M_ext H_M)
+R = 6360, Ra = 6420, observador O = (0, R + 0,6, 0)
+b = O . d, tmax = -b + sqrt(b^2 - (|O|^2 - Ra^2))
+P(t) = O + t d, h = |P| - R
 ```
 
-Constantes e fontes:
+Densidades relativas e coeficientes de extincao e espalhamento em
+1/km, canais RGB:
 
-- `beta_R = (5,802; 13,558; 33,100) x 10^-6 1/m` em 680, 550 e
-  440 nm, `H_R = 8000 m`, `H_M = 1200 m`: Bruneton e Neyret 2008,
-  Precomputed Atmospheric Scattering, e Hillaire 2020.
-- `beta_M_esp = 3,996 x 10^-6 1/m`, `beta_M_ext = 4,440 x 10^-6 1/m`,
-  `g = 0,8` Cornette e Shanks: Hillaire 2020.
-- Massa de ar: Kasten e Young 1989, Revised optical air mass tables
-  and approximation formula, Applied Optics 28, 4735 a 4738.
-- Raio angular medio do Sol 0,00465 rad para o disco.
+```
+rhoR = exp(-h/8), rhoM = exp(-h/1,2), rhoO = max(0, 1 - |h-25|/15)
+betaR = (5,802; 13,558; 33,100) x 10^-3
+betaM_esp = 3,996 x 10^-3, betaM_ext = 8,396 x 10^-3
+betaO = (0,650; 1,881; 0,085) x 10^-3, g = 0,8
+mu = d . s
+PR = 3/(16 pi) (1 + mu^2)
+PM = 3/(8 pi) (1-g^2)(1+mu^2) / ((2+g^2)(1+g^2-2g mu)^1,5)
+Tatm(A,B) = exp(-integral de betaR rhoR + betaM_ext rhoM + betaO rhoO ds)
+V = 0 se P.s < 0 e (P.s)^2 > |P|^2 - R^2, senao 1   (sombra da Terra)
+Lceu = E soma Tatm(O,Pk) Tatm(Pk,Sol) V (betaR rhoR PR + betaM_esp rhoM PM) ds
+N = 32 passos, E = 20
+```
 
-Aproximacoes declaradas: atmosfera plano-paralela com densidade
-exponencial integrada pela massa de ar, atenuacao do sol no ponto
-medio, sem espalhamento multiplo, sem ozonio, irradiancia solar no
-topo normalizada em 1 por canal. Exposicao, gama 2,2 e ganhos de
-canal 1,35, 1,0 e 0,85 sao escolha artistica. Nuvem fBm e artistica.
+Nuvem volumetrica por genero. Suavizacao cubica
+`S(a,b,x) = t^2 (3-2t)` com `t` clampado, fBm de 5 oitavas com pesos
+`0,5^(n+1)` normalizado por `0,96875`, camada esferica entre `zb` e
+`zt`, `u = (h-zb)/(zt-zb)`, coordenadas de ruido
+`q = (x/Lx, h/Ly, z/Lz)`:
+
+```
+E:  n = fbm(q)
+G:  n = 0,5 fbm(q) + 0,5 (1 - Worley3D(q))
+Fb: n = fbm(qx + 2 fbm(0,5 q), qy, qz)^2
+perfil plano:  P = S(0; 0,1; u) (1 - S(0,9; 1; u))
+perfil cumulo: P = S(0; 0,07; u) (1 - S(0,2; 1; u))
+perfil Cb:     P = S(0; 0,05; u) (1 - S(0,9; 1; u)), C(u) = C (1 + 0,8 S(0,7; 0,9; u))
+rho = clamp((n - (1-C))/C, 0, 1) P, sigma_ext = sigma rho
+```
+
+Tabela dos 10 generos, `zb` e `zt` em km, `sigma` em 1/km, `C`
+cobertura, `L` escala do ruido em km:
+
+| genero | zb a zt | sigma | C | Lx, Ly, Lz | ruido | perfil |
+| --- | --- | --- | --- | --- | --- | --- |
+| cirrus | 8 a 9 | 0,3 | 0,4 | 12; 0,5; 1,5 | Fb | plano |
+| cirrocumulus | 7 a 7,3 | 1 | 0,5 | 0,4; 0,3; 0,4 | G | plano |
+| cirrostratus | 7 a 9 | 0,2 | 0,9 | 20; 1; 20 | E | plano |
+| altocumulus | 4 a 4,4 | 10 | 0,5 | 1; 0,4; 1 | G | plano |
+| altostratus | 3 a 5 | 5 | 0,95 | 15; 1; 15 | E | plano |
+| nimbostratus | 1 a 4 | 30 | 1,0 | 10; 1,5; 10 | E | plano |
+| stratocumulus | 1 a 1,5 | 25 | 0,7 | 2; 0,5; 2 | G | plano |
+| stratus | 0,3 a 0,7 | 20 | 1,0 | 6; 0,4; 6 | E | plano |
+| cumulus | 1 a 2,5 | 40 | 0,35 | 1,2; 1; 1,2 | G | cumulo |
+| cumulonimbus | 1 a 12 | 60 | 0,3 | 6; 4; 6 | G | Cb |
+
+Fase e iluminacao da nuvem:
+
+```
+HG(g) = (1-g^2) / (4 pi (1+g^2-2g mu)^1,5)
+Pn = 0,7 HG(0,8) + 0,3 HG(-0,3)
+tau_s = integral de sigma_ext do ponto ate o Sol
+luz = E Tatm(P,Sol) V soma n=0..2 de 0,5^n Pn exp(-0,5^n tau_s)
+amb = Lzenite (0,5 + 0,5 u)
+Ln acumula Tn Tatm(O,P) (luz + amb) (1-a), a = exp(-sigma_ext ds)
+L = Ln + Tn Lceu, Cor = 1 - exp(-L), pixel = 255 Cor^(1/2,2)
+```
+
+Adaptacoes declaradas, sem mudar formula:
+
+- Panorama equiretangular 2:1 no lugar do enquadramento de camera dos
+  calculos, porque o EET injeta o ceu no pipeline do Enki via
+  `ENKI_SKY`, convencao lida em `sky.wgsl` dela: `u = atan2(z,x)/(2 pi)
+  + 0,5`, `v = acos(y)/pi`. A direcao do raio e do Sol generaliza por
+  azimute e elevacao. A origem do azimute gira em relacao ao
+  enquadramento original, as formulas por direcao sao invariantes a
+  essa rotacao.
+- Transmitancia do Sol por tabela pre-calculada uma vez por processo,
+  grade 97 alturas por 257 valores de mu, integral direta de 32 passos
+  na construcao, interpolacao bilinear. Erro maximo medido contra
+  integral direta de 256 passos: 3,37e-3 relativo no dominio de uso,
+  fora da sombra da Terra. E o pre-calculo que segura o custo.
+- Transmitancia da vista acumulada passo a passo na marcha do ceu, em
+  vez de integral separada por amostra.
+- Passos de nuvem por genero, de 16 a 32, declarados no codigo.
+  Convergencia medida no cumulus contra 128 passos.
+- `tau_s` por quadratura de Simpson por segmento da camada,
+  reaproveitando a densidade do ponto, duas avaliacoes novas por
+  segmento.
+- Observador dentro da camada, caso do stratus com base em 0,3 km e
+  observador em 0,6 km: a marcha usa os segmentos do raio dentro da
+  casca esferica da camada, generalizacao geometrica da integral.
+- Deriva da nuvem com o tempo de 0,01 km/s no eixo x, apresentacao.
+- Silhueta de morros periodica no azimute para nao rasgar a emenda do
+  panorama, preto abaixo do limiar, como nos calculos.
+- Ruido de valor trilinear e Worley com tres deslocamentos derivados
+  de um hash por celula. A realizacao do ruido e escolha de
+  implementacao, as formulas de combinacao sao as dos calculos.
+- Sem espalhamento multiplo da atmosfera, so o simples com sombra da
+  Terra e ozonio. Na nuvem, as tres ordens da formula de luz.
 
 ## Agua
 
@@ -148,7 +226,7 @@ hash do payload original. Numeros no README.
 ## O que a Haruna provavelmente vai querer mudar
 
 - Limiares e cores de bioma contra o `biomes.rs` dela.
-- Espalhamento multiplo e ozonio no ceu, ou LUT estilo Bruneton.
+- Espalhamento multiplo da atmosfera e refinamento da tabela de transmitancia.
 - Espectro de ondas da agua, talvez Phillips ou JONSWAP com vento.
 - Exposicao, gama e ganhos de canal.
 - Backend GPU atras da C ABI, com a validacao como contrato.

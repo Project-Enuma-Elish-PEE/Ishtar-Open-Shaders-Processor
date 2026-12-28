@@ -1,4 +1,4 @@
-! Ishtar Open Shaders-Processor, iteracao 2 cientifica.
+! Ishtar Open Shaders-Processor, iteracao 3 cientifica.
 ! Nucleo Fortran em precisao dupla (real64): processamento de tipo, ceu,
 ! iluminacao e agua. Biblioteca chamavel via C ABI (bind(C)).
 ! Saida RGBA8, linha a linha, origem no canto superior esquerdo.
@@ -12,9 +12,11 @@
 ! sobre os bytes produzidos.
 !
 ! Fisica e fontes, detalhe no README:
-! - Ceu: espalhamento Rayleigh e Mie de espalhamento simples, coeficientes
-!   e alturas de escala de Bruneton e Neyret 2008 e Hillaire 2020,
-!   massa de ar de Kasten e Young 1989, fase Cornette e Shanks.
+! - Ceu: atmosfera esferica com espalhamento simples Rayleigh e Mie,
+!   absorcao por ozonio, sombra da Terra e nuvens volumetricas dos
+!   10 generos. Calculos trazidos por Mateus de especialistas
+!   consultados por ele, sem identificacao, em 2026-12-28. Coeficientes
+!   conferem com Bruneton e Neyret 2008 e Hillaire 2020.
 ! - Agua: soma de ondas de gravidade com relacao de dispersao
 !   omega^2 = g k tanh(k h), gradiente analitico, Fresnel de Schlick
 !   com indice de refracao da agua e especular GGX normalizado.
@@ -34,6 +36,10 @@ module ishtar_nucleo
   public :: fase_rayleigh, fase_mie, massa_de_ar, dispersao_omega
   public :: fresnel_schlick, f0_agua, ruido_grad, fbm_grad, altura_grad
   public :: agua_campo, ceu_radiancia, brdf_lambert
+  public :: densidades_atm, fase_hg, fase_nuvem, sombra_terra
+  public :: profundidade_optica, transmitancia_lut, preparar_transmitancia
+  public :: perfil_nuvem, densidade_nuvem, genero_info, radiancia_ceu
+  public :: N_GENEROS
   public :: dp
 
   integer, parameter :: dp = real64
@@ -47,15 +53,49 @@ module ishtar_nucleo
   real(dp), parameter :: GRAVIDADE = 9.80665_dp
   ! Indice de refracao da agua a 20 C e 589 nm, valor tabelado usual.
   real(dp), parameter :: N_AGUA = 1.333_dp
-  ! Coeficientes de espalhamento Rayleigh ao nivel do mar, 1/m, canais
-  ! 680, 550 e 440 nm. Bruneton e Neyret 2008, Hillaire 2020.
-  real(dp), parameter :: BETA_R(3) = [5.802e-6_dp, 13.558e-6_dp, 33.100e-6_dp]
-  ! Mie: espalhamento e extincao ao nivel do mar, 1/m, Hillaire 2020.
-  real(dp), parameter :: BETA_M_ESP = 3.996e-6_dp
-  real(dp), parameter :: BETA_M_EXT = 4.440e-6_dp
-  real(dp), parameter :: ALTURA_R = 8000.0_dp   ! m, escala Rayleigh
-  real(dp), parameter :: ALTURA_M = 1200.0_dp   ! m, escala Mie
-  real(dp), parameter :: G_MIE = 0.8_dp         ! assimetria Cornette-Shanks
+  ! Atmosfera em km, calculos dos especialistas consultados por Mateus.
+  real(dp), parameter :: R_TERRA = 6360.0_dp
+  real(dp), parameter :: R_ATM = 6420.0_dp
+  real(dp), parameter :: OBS_ALT = 0.6_dp
+  real(dp), parameter :: E_SOL = 20.0_dp
+  ! Rayleigh, Mie e ozonio ao nivel do mar, 1/km, canais RGB.
+  real(dp), parameter :: BETA_R(3) = [5.802e-3_dp, 13.558e-3_dp, 33.100e-3_dp]
+  real(dp), parameter :: BETA_M_ESP = 3.996e-3_dp
+  real(dp), parameter :: BETA_M_EXT = 8.396e-3_dp
+  real(dp), parameter :: BETA_O(3) = [0.650e-3_dp, 1.881e-3_dp, 0.085e-3_dp]
+  real(dp), parameter :: ALTURA_R = 8.0_dp     ! km, escala Rayleigh
+  real(dp), parameter :: ALTURA_M = 1.2_dp     ! km, escala Mie
+  real(dp), parameter :: G_MIE = 0.8_dp
+  integer, parameter :: N_GENEROS = 10
+  ! Tabela dos 10 generos: base e topo em km, extincao sigma em 1/km,
+  ! cobertura C, escalas Lx Ly Lz em km, ruido 1=E 2=G 3=Fb e perfil
+  ! 1=plano 2=cumulo 3=Cb. Ordem: cirrus, cirrocumulus, cirrostratus,
+  ! altocumulus, altostratus, nimbostratus, stratocumulus, stratus,
+  ! cumulus, cumulonimbus.
+  real(dp), parameter :: GEN_ZB(N_GENEROS) = [8.0_dp, 7.0_dp, 7.0_dp, 4.0_dp, &
+       3.0_dp, 1.0_dp, 1.0_dp, 0.3_dp, 1.0_dp, 1.0_dp]
+  real(dp), parameter :: GEN_ZT(N_GENEROS) = [9.0_dp, 7.3_dp, 9.0_dp, 4.4_dp, &
+       5.0_dp, 4.0_dp, 1.5_dp, 0.7_dp, 2.5_dp, 12.0_dp]
+  real(dp), parameter :: GEN_SIGMA(N_GENEROS) = [0.3_dp, 1.0_dp, 0.2_dp, &
+       10.0_dp, 5.0_dp, 30.0_dp, 25.0_dp, 20.0_dp, 40.0_dp, 60.0_dp]
+  real(dp), parameter :: GEN_COB(N_GENEROS) = [0.4_dp, 0.5_dp, 0.9_dp, 0.5_dp, &
+       0.95_dp, 1.0_dp, 0.7_dp, 1.0_dp, 0.35_dp, 0.3_dp]
+  real(dp), parameter :: GEN_L(3, N_GENEROS) = reshape([ &
+       12.0_dp, 0.5_dp, 1.5_dp,  0.4_dp, 0.3_dp, 0.4_dp, &
+       20.0_dp, 1.0_dp, 20.0_dp, 1.0_dp, 0.4_dp, 1.0_dp, &
+       15.0_dp, 1.0_dp, 15.0_dp, 10.0_dp, 1.5_dp, 10.0_dp, &
+       2.0_dp, 0.5_dp, 2.0_dp,   6.0_dp, 0.4_dp, 6.0_dp, &
+       1.2_dp, 1.0_dp, 1.2_dp,   6.0_dp, 4.0_dp, 6.0_dp], [3, N_GENEROS])
+  integer, parameter :: GEN_RUIDO(N_GENEROS) = [3, 2, 1, 2, 1, 1, 2, 1, 2, 2]
+  integer, parameter :: GEN_PERFIL(N_GENEROS) = [1, 1, 1, 1, 1, 1, 1, 1, 2, 3]
+  ! Tabela de profundidade optica ate o topo da atmosfera por altitude
+  ! e cosseno do zenite da direcao. Pre-calculo declarado: a integral
+  ! direta continua em profundidade_optica e a validacao mede o erro
+  ! da interpolacao contra ela.
+  integer, parameter :: LUT_NH = 97
+  integer, parameter :: LUT_NMU = 257
+  real(dp), save :: lut_tau(3, LUT_NH, LUT_NMU)
+  logical, save :: lut_pronta = .false.
   ! Dominio fisico da textura de agua e profundidade, escolha artistica.
   real(dp), parameter :: AGUA_LADO_M = 64.0_dp
   real(dp), parameter :: AGUA_PROF_M = 20.0_dp
@@ -222,43 +262,478 @@ contains
          0.50572_dp * (96.07995_dp - z_graus)**(-1.6364_dp))
   end function massa_de_ar
 
-  ! Radiancia do ceu por espalhamento simples, forma fechada com massa
-  ! de ar para o caminho do sol e da vista. Aproximacao declarada:
-  ! atmosfera plano-paralela com densidade exponencial integrada pela
-  ! massa de ar, sem espalhamento multiplo e sem ozonio.
-  ! Entrada: cossenos de zenite da vista e do sol e cosseno do angulo
-  ! de espalhamento. Saida: radiancia linear por canal, irradiancia
-  ! solar no topo normalizada em 1 por canal.
-  pure subroutine ceu_radiancia(cos_vista, cos_sol, mu, rad)
+  pure subroutine densidades_atm(h, rho_r, rho_m, rho_o)
+    real(dp), intent(in) :: h
+    real(dp), intent(out) :: rho_r, rho_m, rho_o
+    rho_r = exp(-h / ALTURA_R)
+    rho_m = exp(-h / ALTURA_M)
+    rho_o = max(0.0_dp, 1.0_dp - abs(h - 25.0_dp) / 15.0_dp)
+  end subroutine densidades_atm
+
+  pure function fase_hg(mu, g) result(p)
+    real(dp), intent(in) :: mu, g
+    real(dp) :: p
+    p = (1.0_dp - g * g) / (4.0_dp * PI * (1.0_dp + g * g - 2.0_dp * g * mu)**1.5_dp)
+  end function fase_hg
+
+  pure function fase_nuvem(mu) result(p)
+    real(dp), intent(in) :: mu
+    real(dp) :: p
+    p = 0.7_dp * fase_hg(mu, 0.8_dp) + 0.3_dp * fase_hg(mu, -0.3_dp)
+  end function fase_nuvem
+
+  pure function sombra_terra(ponto, sol) result(v)
+    real(dp), intent(in) :: ponto(3), sol(3)
+    real(dp) :: v, ps
+    ps = dot_product(ponto, sol)
+    if (ps < 0.0_dp .and. ps * ps > dot_product(ponto, ponto) - R_TERRA * R_TERRA) then
+      v = 0.0_dp
+    else
+      v = 1.0_dp
+    end if
+  end function sombra_terra
+
+  ! Integral direta da extincao do ponto a altitude h, na direcao com
+  ! cosseno de zenite mu, ate sair da atmosfera ou bater na Terra.
+  pure subroutine profundidade_optica(h, mu, tau, passos)
+    real(dp), intent(in) :: h, mu
+    real(dp), intent(out) :: tau(3)
+    integer, intent(in), optional :: passos
+    integer :: n, i, c
+    real(dp) :: r0, b, disc, t_fim, ds, t, hh, rho_r, rho_m, rho_o
+    n = 256
+    if (present(passos)) n = max(1, passos)
+    r0 = R_TERRA + h
+    b = r0 * mu
+    disc = b * b - (r0 * r0 - R_ATM * R_ATM)
+    t_fim = -b + sqrt(max(0.0_dp, disc))
+    disc = b * b - (r0 * r0 - R_TERRA * R_TERRA)
+    if (mu < 0.0_dp .and. disc > 0.0_dp) t_fim = min(t_fim, -b - sqrt(disc))
+    tau = 0.0_dp
+    if (t_fim <= 0.0_dp) return
+    ds = t_fim / real(n, dp)
+    do i = 1, n
+      t = (real(i, dp) - 0.5_dp) * ds
+      hh = sqrt(r0 * r0 + 2.0_dp * b * t + t * t) - R_TERRA
+      call densidades_atm(hh, rho_r, rho_m, rho_o)
+      do c = 1, 3
+        tau(c) = tau(c) + (BETA_R(c) * rho_r + BETA_M_EXT * rho_m + &
+                           BETA_O(c) * rho_o) * ds
+      end do
+    end do
+  end subroutine profundidade_optica
+
+  subroutine preparar_transmitancia()
+    integer :: i, j
+    real(dp) :: h, mu, tau(3)
+    if (lut_pronta) return
+    !$omp parallel do schedule(static) private(i, h, mu, tau)
+    do j = 1, LUT_NMU
+      ! Grade concentrada perto de mu=0, o limbo, onde tau varia rapido.
+      mu = -1.0_dp + 2.0_dp * real(j - 1, dp) / real(LUT_NMU - 1, dp)
+      mu = sign(mu * mu, mu)
+      do i = 1, LUT_NH
+        h = 60.0_dp * (real(i - 1, dp) / real(LUT_NH - 1, dp))**2
+        call profundidade_optica(h, mu, tau, 32)
+        lut_tau(:, i, j) = tau
+      end do
+    end do
+    !$omp end parallel do
+    lut_pronta = .true.
+  end subroutine preparar_transmitancia
+
+  subroutine tau_lut(h, mu, tau)
+    real(dp), intent(in) :: h, mu
+    real(dp), intent(out) :: tau(3)
+    real(dp) :: fh, fmu, th, tmu
+    integer :: ih, imu
+    call preparar_transmitancia()
+    fh = sqrt(max(0.0_dp, min(60.0_dp, h)) / 60.0_dp) * real(LUT_NH - 1, dp)
+    fmu = max(-1.0_dp, min(1.0_dp, mu))
+    fmu = (sign(sqrt(abs(fmu)), fmu) + 1.0_dp) * 0.5_dp * real(LUT_NMU - 1, dp)
+    ih = min(LUT_NH - 2, int(fh)); imu = min(LUT_NMU - 2, int(fmu))
+    th = fh - real(ih, dp); tmu = fmu - real(imu, dp)
+    tau = (1.0_dp - th) * (1.0_dp - tmu) * lut_tau(:, ih + 1, imu + 1) + &
+          th * (1.0_dp - tmu) * lut_tau(:, ih + 2, imu + 1) + &
+          (1.0_dp - th) * tmu * lut_tau(:, ih + 1, imu + 2) + &
+          th * tmu * lut_tau(:, ih + 2, imu + 2)
+  end subroutine tau_lut
+
+  subroutine transmitancia_lut(h, mu, trans)
+    real(dp), intent(in) :: h, mu
+    real(dp), intent(out) :: trans(3)
+    real(dp) :: tau(3)
+    call tau_lut(h, mu, tau)
+    trans = exp(-tau)
+  end subroutine transmitancia_lut
+
+  pure function suavizar3(a, b, x) result(s)
+    real(dp), intent(in) :: a, b, x
+    real(dp) :: s, t
+    t = max(0.0_dp, min(1.0_dp, (x - a) / (b - a)))
+    s = t * t * (3.0_dp - 2.0_dp * t)
+  end function suavizar3
+
+  pure subroutine genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
+    integer, intent(in) :: genero
+    real(dp), intent(out) :: zb, zt, sigma, cobertura, escala(3)
+    integer, intent(out) :: ruido, perfil
+    zb = GEN_ZB(genero); zt = GEN_ZT(genero); sigma = GEN_SIGMA(genero)
+    cobertura = GEN_COB(genero); escala = GEN_L(:, genero)
+    ruido = GEN_RUIDO(genero); perfil = GEN_PERFIL(genero)
+  end subroutine genero_info
+
+  pure function perfil_nuvem(genero, u) result(p)
+    integer, intent(in) :: genero
+    real(dp), intent(in) :: u
+    real(dp) :: p
+    select case (GEN_PERFIL(genero))
+    case (2)
+      p = suavizar3(0.0_dp, 0.07_dp, u) * (1.0_dp - suavizar3(0.2_dp, 1.0_dp, u))
+    case (3)
+      p = suavizar3(0.0_dp, 0.05_dp, u) * (1.0_dp - suavizar3(0.9_dp, 1.0_dp, u))
+    case default
+      p = suavizar3(0.0_dp, 0.1_dp, u) * (1.0_dp - suavizar3(0.9_dp, 1.0_dp, u))
+    end select
+  end function perfil_nuvem
+
+  pure function hash3(ix, iy, iz, semente, canal) result(v)
+    integer(c_int64_t), intent(in) :: ix, iy, iz, semente, canal
+    real(dp) :: v
+    integer(c_int) :: h
+    h = int(ix, c_int) * 374761393_c_int + int(iy, c_int) * 668265263_c_int + &
+        int(iz, c_int) * 1440662683_c_int + int(semente, c_int) * int(z'85EBCA6B', c_int) + &
+        int(canal, c_int) * int(z'C2B2AE35', c_int)
+    h = ieor(h, ishft(h, -13))
+    h = h * 1274126177_c_int
+    h = ieor(h, ishft(h, -16))
+    v = real(iand(h, 16777215_c_int), dp) / 16777216.0_dp
+  end function hash3
+
+  pure function ruido3(x, y, z, semente, canal) result(v)
+    real(dp), intent(in) :: x, y, z
+    integer(c_int64_t), intent(in) :: semente, canal
+    real(dp) :: v, fx, fy, fz, c000, c100, c010, c110, c001, c101, c011, c111
+    integer(c_int64_t) :: ix, iy, iz
+    ix = floor(x, c_int64_t); iy = floor(y, c_int64_t); iz = floor(z, c_int64_t)
+    fx = suavizar3(0.0_dp, 1.0_dp, x - real(ix, dp))
+    fy = suavizar3(0.0_dp, 1.0_dp, y - real(iy, dp))
+    fz = suavizar3(0.0_dp, 1.0_dp, z - real(iz, dp))
+    c000 = hash3(ix, iy, iz, semente, canal)
+    c100 = hash3(ix + 1, iy, iz, semente, canal)
+    c010 = hash3(ix, iy + 1, iz, semente, canal)
+    c110 = hash3(ix + 1, iy + 1, iz, semente, canal)
+    c001 = hash3(ix, iy, iz + 1, semente, canal)
+    c101 = hash3(ix + 1, iy, iz + 1, semente, canal)
+    c011 = hash3(ix, iy + 1, iz + 1, semente, canal)
+    c111 = hash3(ix + 1, iy + 1, iz + 1, semente, canal)
+    v = ((c000 + (c100 - c000) * fx) * (1.0_dp - fy) + &
+         (c010 + (c110 - c010) * fx) * fy) * (1.0_dp - fz) + &
+        ((c001 + (c101 - c001) * fx) * (1.0_dp - fy) + &
+         (c011 + (c111 - c011) * fx) * fy) * fz
+  end function ruido3
+
+  pure function fbm3(x, y, z, semente, canal) result(v)
+    real(dp), intent(in) :: x, y, z
+    integer(c_int64_t), intent(in) :: semente, canal
+    real(dp) :: v, amp, escala
+    integer :: n
+    v = 0.0_dp; amp = 0.5_dp; escala = 1.0_dp
+    do n = 0, 4
+      v = v + amp * ruido3(x * escala, y * escala, z * escala, &
+                           semente, canal + int(n, c_int64_t))
+      amp = amp * 0.5_dp; escala = escala * 2.0_dp
+    end do
+    v = v / 0.96875_dp
+  end function fbm3
+
+  pure function worley3(x, y, z, semente, canal) result(v)
+    real(dp), intent(in) :: x, y, z
+    integer(c_int64_t), intent(in) :: semente, canal
+    real(dp) :: v, dx, dy, dz, dist2
+    integer(c_int64_t) :: ix, iy, iz, jx, jy, jz
+    ix = floor(x, c_int64_t); iy = floor(y, c_int64_t); iz = floor(z, c_int64_t)
+    v = huge(1.0_dp)
+    do jz = iz - 1, iz + 1
+      do jy = iy - 1, iy + 1
+        do jx = ix - 1, ix + 1
+          block
+            real(dp) :: hv
+            hv = hash3(jx, jy, jz, semente, canal)
+            dx = real(jx, dp) + hv - x
+            dy = real(jy, dp) + (hv * 251.0_dp - floor(hv * 251.0_dp)) - y
+            dz = real(jz, dp) + (hv * 65521.0_dp - floor(hv * 65521.0_dp)) - z
+          end block
+          dist2 = dx * dx + dy * dy + dz * dz
+          if (dist2 < v) v = dist2
+        end do
+      end do
+    end do
+    v = sqrt(v)
+  end function worley3
+
+  ! Densidade relativa da nuvem no ponto local (x, h, z) em km, com h
+  ! altitude. Fora da camada devolve zero. sigma_ext sai em 1/km.
+  pure subroutine densidade_nuvem(genero, x, h, z, semente, tempo, rho, sigma_ext)
+    integer, intent(in) :: genero
+    real(dp), intent(in) :: x, h, z, tempo
+    integer(c_int64_t), intent(in) :: semente
+    real(dp), intent(out) :: rho, sigma_ext
+    real(dp) :: zb, zt, sigma, cobertura, escala(3), u, q(3), f, w, n, cob_u
+    integer :: ruido, perfil
+    rho = 0.0_dp; sigma_ext = 0.0_dp
+    if (genero < 1 .or. genero > N_GENEROS) return
+    call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
+    if (h < zb .or. h > zt) return
+    u = (h - zb) / (zt - zb)
+    ! Deriva com o tempo: escolha de apresentacao declarada, 36 km/h.
+    q = [(x - tempo * 0.01_dp) / escala(1), h / escala(2), z / escala(3)]
+    select case (ruido)
+    case (2)
+      f = fbm3(q(1), q(2), q(3), semente, 71_c_int64_t)
+      w = worley3(q(1), q(2), q(3), semente, 83_c_int64_t)
+      n = 0.5_dp * f + 0.5_dp * (1.0_dp - w)
+    case (3)
+      f = fbm3(0.5_dp * q(1), 0.5_dp * q(2), 0.5_dp * q(3), semente, 97_c_int64_t)
+      n = fbm3(q(1) + 2.0_dp * f, q(2), q(3), semente, 71_c_int64_t)**2
+    case default
+      n = fbm3(q(1), q(2), q(3), semente, 71_c_int64_t)
+    end select
+    cob_u = cobertura
+    if (perfil == 3) cob_u = cobertura * (1.0_dp + 0.8_dp * &
+                             suavizar3(0.7_dp, 0.9_dp, u))
+    rho = max(0.0_dp, min(1.0_dp, (n - (1.0_dp - cob_u)) / cob_u)) * &
+          perfil_nuvem(genero, u)
+    sigma_ext = sigma * rho
+  end subroutine densidade_nuvem
+
+  ! Segmentos do raio dentro da casca esferica da camada, limitados
+  ! pela Terra e pelo topo da atmosfera. Devolve ate dois segmentos.
+  pure subroutine segmentos_camada(origem, direcao, zb, zt, seg, nseg)
+    real(dp), intent(in) :: origem(3), direcao(3), zb, zt
+    real(dp), intent(out) :: seg(2, 2)
+    integer, intent(out) :: nseg
+    real(dp) :: b, c, disc, raizes(4), t_max, pontos(6), meio, hh
+    integer :: i, j, np
+    b = dot_product(origem, direcao)
+    c = dot_product(origem, origem)
+    disc = b * b - (c - R_ATM * R_ATM)
+    t_max = -b + sqrt(max(0.0_dp, disc))
+    disc = b * b - (c - R_TERRA * R_TERRA)
+    if (disc > 0.0_dp .and. -b - sqrt(disc) > 0.0_dp) &
+      t_max = min(t_max, -b - sqrt(disc))
+    raizes = -1.0_dp
+    disc = b * b - (c - (R_TERRA + zb)**2)
+    if (disc >= 0.0_dp) then
+      raizes(1) = -b - sqrt(disc); raizes(2) = -b + sqrt(disc)
+    end if
+    disc = b * b - (c - (R_TERRA + zt)**2)
+    if (disc >= 0.0_dp) then
+      raizes(3) = -b - sqrt(disc); raizes(4) = -b + sqrt(disc)
+    end if
+    pontos = [0.0_dp, t_max, raizes]
+    do i = 1, 5
+      do j = i + 1, 6
+        if (pontos(j) < pontos(i)) then
+          meio = pontos(i); pontos(i) = pontos(j); pontos(j) = meio
+        end if
+      end do
+    end do
+    seg = 0.0_dp; nseg = 0
+    do i = 1, 5
+      if (pontos(i + 1) <= max(0.0_dp, pontos(i))) cycle
+      if (pontos(i) >= t_max) cycle
+      meio = 0.5_dp * (max(0.0_dp, pontos(i)) + min(t_max, pontos(i + 1)))
+      hh = sqrt(c + 2.0_dp * b * meio + meio * meio) - R_TERRA
+      if (hh >= zb .and. hh <= zt .and. nseg < 2) then
+        nseg = nseg + 1
+        seg(1, nseg) = max(0.0_dp, pontos(i))
+        seg(2, nseg) = min(t_max, pontos(i + 1))
+      end if
+    end do
+    np = nseg
+    if (np == 0) seg = 0.0_dp
+  end subroutine segmentos_camada
+
+  ! Radiancia do ceu com nuvem do genero pedido, 0 sem nuvem, na
+  ! direcao d com sol s, vetores unitarios com y para cima.
+  subroutine radiancia_ceu(d, s, genero, semente, tempo, passos_ceu, &
+                           passos_nuvem, rad, rad_zenite_in)
+    real(dp), intent(in) :: d(3), s(3), tempo
+    integer, intent(in) :: genero, passos_ceu, passos_nuvem
+    integer(c_int64_t), intent(in) :: semente
+    real(dp), intent(out) :: rad(3)
+    real(dp), intent(in), optional :: rad_zenite_in(3)
+    real(dp) :: origem(3), b, disc, t_max, ds, t, ponto(3), h, mu
+    real(dp) :: rho_r, rho_m, rho_o, tau_vista(3), trans_vista(3), trans_sol(3)
+    real(dp) :: pr, pm, vis, rad_ceu(3), rad_zenite(3), zenite(3)
+    integer :: i, c
+    origem = [0.0_dp, R_TERRA + OBS_ALT, 0.0_dp]
+    mu = max(-1.0_dp, min(1.0_dp, dot_product(d, s)))
+    pr = fase_rayleigh(mu); pm = fase_mie(mu, G_MIE)
+    b = dot_product(origem, d)
+    disc = b * b - (dot_product(origem, origem) - R_ATM * R_ATM)
+    t_max = -b + sqrt(max(0.0_dp, disc))
+    disc = b * b - (dot_product(origem, origem) - R_TERRA * R_TERRA)
+    if (disc > 0.0_dp .and. -b - sqrt(disc) > 0.0_dp) &
+      t_max = min(t_max, -b - sqrt(disc))
+    ds = t_max / real(max(1, passos_ceu), dp)
+    tau_vista = 0.0_dp; rad_ceu = 0.0_dp
+    do i = 1, max(1, passos_ceu)
+      t = (real(i, dp) - 0.5_dp) * ds
+      ponto = origem + t * d
+      h = sqrt(dot_product(ponto, ponto)) - R_TERRA
+      call densidades_atm(h, rho_r, rho_m, rho_o)
+      vis = sombra_terra(ponto, s)
+      if (vis > 0.0_dp) then
+        call transmitancia_lut(h, dot_product(ponto, s) / &
+                               sqrt(dot_product(ponto, ponto)), trans_sol)
+      else
+        trans_sol = 0.0_dp
+      end if
+      do c = 1, 3
+        trans_vista(c) = exp(-(tau_vista(c) + 0.5_dp * ds * &
+          (BETA_R(c) * rho_r + BETA_M_EXT * rho_m + BETA_O(c) * rho_o)))
+        rad_ceu(c) = rad_ceu(c) + E_SOL * trans_vista(c) * trans_sol(c) * vis * &
+          (BETA_R(c) * rho_r * pr + BETA_M_ESP * rho_m * pm) * ds
+        tau_vista(c) = tau_vista(c) + ds * &
+          (BETA_R(c) * rho_r + BETA_M_EXT * rho_m + BETA_O(c) * rho_o)
+      end do
+    end do
+    rad = rad_ceu
+    if (genero < 1 .or. genero > N_GENEROS) return
+    if (present(rad_zenite_in)) then
+      rad_zenite = rad_zenite_in
+    else
+      zenite = [0.0_dp, 1.0_dp, 0.0_dp]
+      call radiancia_ceu_sem_nuvem(zenite, s, passos_ceu, rad_zenite)
+    end if
+    call integrar_nuvem(origem, d, s, genero, semente, tempo, &
+                        passos_nuvem, mu, rad_ceu, rad_zenite, rad)
+  end subroutine radiancia_ceu
+
+  subroutine radiancia_ceu_sem_nuvem(d, s, passos_ceu, rad)
+    real(dp), intent(in) :: d(3), s(3)
+    integer, intent(in) :: passos_ceu
+    real(dp), intent(out) :: rad(3)
+    call radiancia_ceu(d, s, 0, 0_c_int64_t, 0.0_dp, passos_ceu, 1, rad)
+  end subroutine radiancia_ceu_sem_nuvem
+
+  subroutine integrar_nuvem(origem, d, s, genero, semente, tempo, passos, &
+                            mu, rad_ceu, rad_zenite, rad)
+    real(dp), intent(in) :: origem(3), d(3), s(3), tempo, mu
+    real(dp), intent(in) :: rad_ceu(3), rad_zenite(3)
+    integer, intent(in) :: genero, passos
+    integer(c_int64_t), intent(in) :: semente
+    real(dp), intent(out) :: rad(3)
+    real(dp) :: zb, zt, sigma, cobertura, escala(3), seg(2, 2)
+    real(dp) :: ln(3), tn, t0, t1, ds, t, ponto(3), h, u, rho, sigma_ext, a
+    real(dp) :: trans_sol(3), trans_vista(3), tau_obs(3), tau_ponto(3)
+    real(dp) :: luz(3), amb(3), vis, pn, tau_s
+    integer :: ruido, perfil, nseg, k, i, ordem
+    call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
+    call segmentos_camada(origem, d, zb, zt, seg, nseg)
+    ln = 0.0_dp; tn = 1.0_dp
+    pn = fase_nuvem(mu)
+    do k = 1, nseg
+      t0 = seg(1, k); t1 = seg(2, k)
+      ds = (t1 - t0) / real(max(1, passos), dp)
+      do i = 1, max(1, passos)
+        if (tn < 0.001_dp) exit
+        t = t0 + (real(i, dp) - 0.5_dp) * ds
+        ponto = origem + t * d
+        h = sqrt(dot_product(ponto, ponto)) - R_TERRA
+        call densidade_nuvem(genero, ponto(1), h, ponto(3), semente, &
+                             tempo, rho, sigma_ext)
+        if (sigma_ext <= 0.0_dp) cycle
+        u = (h - zb) / (zt - zb)
+        vis = sombra_terra(ponto, s)
+        if (vis > 0.0_dp) then
+          call transmitancia_lut(h, dot_product(ponto, s) / &
+                                 sqrt(dot_product(ponto, ponto)), trans_sol)
+          tau_s = tau_nuvem_sol(ponto, s, genero, semente, tempo, sigma_ext)
+          luz = 0.0_dp
+          do ordem = 0, 2
+            luz = luz + E_SOL * trans_sol * vis * (0.5_dp**ordem) * pn * &
+                  exp(-(0.5_dp**ordem) * tau_s)
+          end do
+        else
+          luz = 0.0_dp
+        end if
+        amb = rad_zenite * (0.5_dp + 0.5_dp * u)
+        ! Tatm(O,P): profundidade optica do observador ate o topo na
+        ! direcao da vista menos a do ponto ate o topo na mesma
+        ! direcao, as duas pela tabela. E a integral no trecho O a P.
+        call tau_lut(OBS_ALT, d(2), tau_obs)
+        call tau_lut(h, dot_product(ponto, d) / &
+                     sqrt(dot_product(ponto, ponto)), tau_ponto)
+        trans_vista = exp(-max(0.0_dp, tau_obs - tau_ponto))
+        a = exp(-sigma_ext * ds)
+        ln = ln + tn * trans_vista * (luz + amb) * (1.0_dp - a)
+        tn = tn * a
+      end do
+    end do
+    rad = ln + tn * rad_ceu
+    if (any(rad /= rad)) rad = rad_ceu
+  end subroutine integrar_nuvem
+
+  ! Integral de sigma_ext do ponto ate sair da camada na direcao do
+  ! Sol, quadratura de Simpson por segmento reaproveitando a
+  ! densidade ja calculada no ponto: duas avaliacoes novas por
+  ! segmento em vez de marchar a camada inteira de novo.
+  function tau_nuvem_sol(ponto, s, genero, semente, tempo, sigma_ponto) &
+      result(tau_s)
+    real(dp), intent(in) :: ponto(3), s(3), tempo, sigma_ponto
+    integer, intent(in) :: genero
+    integer(c_int64_t), intent(in) :: semente
+    real(dp) :: tau_s, zb, zt, sigma, cobertura, escala(3), seg(2, 2)
+    real(dp) :: p(3), h, rho, sigma_meio, sigma_fim, comprimento, sigma_ini
+    integer :: ruido, perfil, nseg, k
+    call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
+    call segmentos_camada(ponto, s, zb, zt, seg, nseg)
+    tau_s = 0.0_dp
+    do k = 1, nseg
+      comprimento = seg(2, k) - seg(1, k)
+      if (comprimento <= 0.0_dp) cycle
+      p = ponto + 0.5_dp * (seg(1, k) + seg(2, k)) * s
+      h = sqrt(dot_product(p, p)) - R_TERRA
+      call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
+                           rho, sigma_meio)
+      p = ponto + seg(2, k) * s
+      h = sqrt(dot_product(p, p)) - R_TERRA
+      call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
+                           rho, sigma_fim)
+      if (k == 1 .and. seg(1, k) <= 0.0_dp) then
+        tau_s = tau_s + comprimento * &
+          (sigma_ponto + 4.0_dp * sigma_meio + sigma_fim) / 6.0_dp
+      else
+        p = ponto + seg(1, k) * s
+        h = sqrt(dot_product(p, p)) - R_TERRA
+        call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
+                             rho, sigma_ini)
+        tau_s = tau_s + comprimento * &
+          (sigma_ini + 4.0_dp * sigma_meio + sigma_fim) / 6.0_dp
+      end if
+    end do
+  end function tau_nuvem_sol
+
+  ! Compatibilidade: radiancia sem nuvem a partir dos cossenos.
+  subroutine ceu_radiancia(cos_vista, cos_sol, mu, rad)
     real(dp), intent(in) :: cos_vista, cos_sol, mu
     real(dp), intent(out) :: rad(3)
-    real(dp) :: am_vista, am_sol
-    am_vista = massa_de_ar(acos(max(-1.0_dp, min(1.0_dp, cos_vista))))
-    am_sol = massa_de_ar(acos(max(-1.0_dp, min(1.0_dp, cos_sol))))
-    call ceu_radiancia_am(am_vista, am_sol, mu, rad)
+    real(dp) :: d(3), s(3), dv, ds_h
+    dv = sqrt(max(0.0_dp, 1.0_dp - cos_vista * cos_vista))
+    d = [dv, cos_vista, 0.0_dp]
+    if (dv > 1.0e-12_dp) then
+      ds_h = (mu - cos_vista * cos_sol) / dv
+    else
+      ds_h = sqrt(max(0.0_dp, 1.0_dp - cos_sol * cos_sol))
+    end if
+    ds_h = max(-1.0_dp, min(1.0_dp, ds_h))
+    s = [ds_h, cos_sol, sqrt(max(0.0_dp, 1.0_dp - cos_sol * cos_sol - ds_h * ds_h))]
+    call radiancia_ceu_sem_nuvem(d, s, 32, rad)
   end subroutine ceu_radiancia
 
-  pure subroutine ceu_radiancia_am(am_vista, am_sol, mu, rad)
-    real(dp), intent(in) :: am_vista, am_sol, mu
-    real(dp), intent(out) :: rad(3)
-    real(dp) :: tau_vista(3), tau_sol(3), tau_total(3)
-    real(dp) :: fonte(3), pr, pm
-    integer :: c
-    pr = fase_rayleigh(mu)
-    pm = fase_mie(mu, G_MIE)
-    do c = 1, 3
-      tau_vista(c) = (BETA_R(c) * ALTURA_R + BETA_M_EXT * ALTURA_M) * am_vista
-      tau_sol(c) = (BETA_R(c) * ALTURA_R + BETA_M_EXT * ALTURA_M) * am_sol
-      tau_total(c) = tau_vista(c) + tau_sol(c)
-      ! Fracao espalhada por canal, ponderada pelas colunas opticas.
-      fonte(c) = (BETA_R(c) * ALTURA_R * pr + BETA_M_ESP * ALTURA_M * pm) / &
-                 (BETA_R(c) * ALTURA_R + BETA_M_EXT * ALTURA_M)
-      ! Integral fechada do espalhamento simples ao longo da vista com
-      ! atenuacao do sol aproximada pela massa de ar no ponto medio.
-      rad(c) = fonte(c) * (1.0_dp - exp(-tau_total(c))) * &
-               exp(-0.5_dp * tau_sol(c))
-    end do
-  end subroutine ceu_radiancia_am
 
   ! Relacao de dispersao de ondas de gravidade em profundidade h.
   pure function dispersao_omega(k, profundidade) result(omega)
@@ -366,12 +841,13 @@ contains
   pure function tom(v) result(r)
     real(dp), intent(in) :: v
     real(dp) :: r
-    ! Exposicao e gama de exibicao: escolha artistica declarada.
-    r = limitar((1.0_dp - exp(-max(0.0_dp, v) * 14.0_dp))**(1.0_dp / 2.2_dp))
+    ! Mapeamento dos especialistas: Cor = 1 - exp(-k L), k = 1,
+    ! pixel proporcional a Cor^(1/2.2).
+    r = limitar((1.0_dp - exp(-max(0.0_dp, v)))**(1.0_dp / 2.2_dp))
   end function tom
 
-  subroutine gerar(tipo, semente, largura, altura_px, tempo, sol_elev, sol_azim, saida, status)
-    integer(c_int), intent(in) :: tipo, largura, altura_px
+  subroutine gerar(tipo, semente, largura, altura_px, tempo, sol_elev, sol_azim, genero, saida, status)
+    integer(c_int), intent(in) :: tipo, largura, altura_px, genero
     integer(c_int64_t), intent(in) :: semente
     real(c_float), intent(in) :: tempo, sol_elev, sol_azim
     type(c_ptr), intent(in) :: saida
@@ -382,8 +858,7 @@ contains
     integer :: comp_m(N_ONDAS), comp_n(N_ONDAS)
     real(dp) :: comp_amp(N_ONDAS), comp_fase(N_ONDAS)
     real(dp) :: comp_omega(N_ONDAS), comp_kx(N_ONDAS), comp_ky(N_ONDAS)
-    real(dp) :: am_sol, ceu_ref(3)
-    real(dp), allocatable :: fator_ceu(:, :)
+    real(dp) :: ceu_ref(3), sol(3), zenite(3), rad_zenite(3)
 
     status = 0_c_int
     if (largura <= 0 .or. altura_px <= 0) then
@@ -392,33 +867,19 @@ contains
     if (tipo < 1_c_int .or. tipo > 4_c_int) then
       status = 2_c_int; return
     end if
+    if (genero < 0_c_int .or. genero > int(N_GENEROS, c_int)) then
+      status = 3_c_int; return
+    end if
     call c_f_pointer(saida, px, [int(largura, c_int64_t) * int(altura_px, c_int64_t) * 4_c_int64_t])
     t_s = real(tempo, dp); elev_s = real(sol_elev, dp); azim_s = real(sol_azim, dp)
     lx = cos(elev_s) * cos(azim_s)
     ly = cos(elev_s) * sin(azim_s)
     lz = sin(elev_s)
-    am_sol = massa_de_ar(max(0.0_dp, PI / 2.0_dp - elev_s))
-    call preparar_ondas(semente, comp_m, comp_n, comp_amp, comp_fase, &
-                        comp_omega, comp_kx, comp_ky)
-    call ceu_radiancia(1.0_dp, lz, lz, ceu_ref)
-    ceu_ref = [tom(ceu_ref(1)), tom(ceu_ref(2)), tom(ceu_ref(3))]
-    ! Fator de atenuacao do ceu por linha: a massa de ar da vista so
-    ! depende da elevacao da linha, entao o exponencial sai do pixel.
-    allocate(fator_ceu(3, altura_px))
-    block
-      integer :: yy, cc
-      real(dp) :: am_v, tau_v, tau_s
-      do yy = 0, altura_px - 1
-        am_v = massa_de_ar(max(0.0_dp, PI / 2.0_dp - &
-                 (1.15_dp - 1.50_dp * real(yy, dp) / real(altura_px, dp))))
-        do cc = 1, 3
-          tau_v = (BETA_R(cc) * ALTURA_R + BETA_M_EXT * ALTURA_M) * am_v
-          tau_s = (BETA_R(cc) * ALTURA_R + BETA_M_EXT * ALTURA_M) * am_sol
-          fator_ceu(cc, yy + 1) = (1.0_dp - exp(-(tau_v + tau_s))) * exp(-0.5_dp * tau_s)
-        end do
-      end do
-    end block
-
+    call preparar_transmitancia()
+    sol = [lx, lz, ly]
+    zenite = [0.0_dp, 1.0_dp, 0.0_dp]
+    call radiancia_ceu(zenite, sol, 0, semente, t_s, 32, 1, rad_zenite)
+    ceu_ref = [tom(rad_zenite(1)), tom(rad_zenite(2)), tom(rad_zenite(3))]
     !$omp parallel do schedule(static) collapse(2) &
     !$omp& private(x, y, u, v, r, g, b, i) &
     !$omp& if(int(largura, c_int64_t) * int(altura_px, c_int64_t) > 16384_c_int64_t)
@@ -428,7 +889,7 @@ contains
         u = real(x, dp) / real(largura, dp)
         select case (tipo)
         case (TIPO_CEU)
-          call pixel_ceu(u, v, t_s, elev_s, azim_s, fator_ceu(:, y + 1), semente, r, g, b)
+          call pixel_ceu(x, y, largura, altura_px, t_s, elev_s, azim_s, int(genero), semente, rad_zenite, r, g, b)
         case (TIPO_AGUA)
           call pixel_agua(u, v, t_s, lx, ly, lz, semente, comp_m, comp_n, &
                           comp_amp, comp_fase, comp_omega, comp_kx, comp_ky, &
@@ -451,37 +912,40 @@ contains
     !$omp end parallel do
   end subroutine gerar
 
-  pure subroutine pixel_ceu(u, v, tempo, elev_s, azim_s, fator, semente, r, g, b)
-    real(dp), intent(in) :: u, v, tempo, elev_s, azim_s, fator(3)
+  subroutine pixel_ceu(x, y, largura, altura_px, tempo, elev_s, azim_s, &
+                       genero, semente, rad_zenite, r, g, b)
+    integer, intent(in) :: x, y, largura, altura_px, genero
+    real(dp), intent(in) :: tempo, elev_s, azim_s, rad_zenite(3)
     integer(c_int64_t), intent(in) :: semente
     real(dp), intent(out) :: r, g, b
-    real(dp) :: azim_v, elev_v, vx, vy, vz, sx, sy, sz, mu, rad(3)
-    real(dp) :: nuvem, lixo1, lixo2, disco
-    ! Panorama: azimute fecha em 2pi, elevacao da vista de -0,35 a 1,15 rad.
-    azim_v = (u - 0.5_dp) * 2.0_dp * PI
-    elev_v = 1.15_dp - 1.50_dp * v
-    vx = cos(elev_v) * cos(azim_v); vy = cos(elev_v) * sin(azim_v); vz = sin(elev_v)
-    sx = cos(elev_s) * cos(azim_s); sy = cos(elev_s) * sin(azim_s); sz = sin(elev_s)
-    mu = max(-1.0_dp, min(1.0_dp, vx * sx + vy * sy + vz * sz))
+    real(dp) :: phi, theta, d(3), sol(3), rad(3), morro, lixo1, lixo2
+    ! Panorama equiretangular 2:1 na convencao do sky.wgsl do Enki:
+    ! u = atan2(dir.z, dir.x)/(2pi) + 0.5 e v = acos(dir.y)/pi, com
+    ! y para cima. As formulas dos especialistas sao por direcao do
+    ! raio; a origem do azimute gira para casar com o panorama dela.
+    phi = ((real(x, dp) + 0.5_dp) / real(largura, dp) - 0.5_dp) * 2.0_dp * PI
+    theta = PI / 2.0_dp - PI * (real(y, dp) + 0.5_dp) / real(altura_px, dp)
+    d = [cos(theta) * cos(phi), sin(theta), cos(theta) * sin(phi)]
+    sol = [cos(elev_s) * cos(azim_s), sin(elev_s), cos(elev_s) * sin(azim_s)]
+    ! Silhueta de morros no horizonte, periodica no azimute para nao
+    ! rasgar a emenda do panorama.
+    call fbm_grad((phi + PI) / (2.0_dp * PI), 0.625_dp, 8_c_int64_t, &
+                  semente, 41_c_int64_t, 5, morro, lixo1, lixo2)
+    if (theta * 180.0_dp / PI < 1.5_dp * morro) then
+      r = 0.0_dp; g = 0.0_dp; b = 0.0_dp
+      return
+    end if
     block
-      real(dp) :: pr, pm
-      integer :: cc
-      pr = fase_rayleigh(mu); pm = fase_mie(mu, G_MIE)
-      do cc = 1, 3
-        rad(cc) = (BETA_R(cc) * ALTURA_R * pr + BETA_M_ESP * ALTURA_M * pm) / &
-                  (BETA_R(cc) * ALTURA_R + BETA_M_EXT * ALTURA_M) * fator(cc)
-      end do
+      integer, parameter :: PASSOS_GENERO(10) = &
+        [16, 32, 16, 32, 24, 16, 32, 16, 32, 32]
+      integer :: passos_nuvem
+      passos_nuvem = 1
+      if (genero >= 1 .and. genero <= N_GENEROS) &
+        passos_nuvem = PASSOS_GENERO(genero)
+      call radiancia_ceu(d, sol, genero, semente, tempo, 32, &
+                         passos_nuvem, rad, rad_zenite)
     end block
-    r = tom(rad(1) * 1.35_dp); g = tom(rad(2)); b = tom(rad(3) * 0.85_dp)
-    ! Disco solar: raio angular medio do Sol, 0,00465 rad, com borda suave.
-    disco = smoothstep_dp(0.999989_dp, 0.999996_dp, mu)
-    r = r + disco * 0.9_dp; g = g + disco * 0.85_dp; b = b + disco * 0.7_dp
-    ! Nuvem fBm artistica sobre o ceu fisico.
-    call fbm_grad(u + tempo * 0.01_dp, v * 0.5_dp, 6_c_int64_t, &
-                  semente, 41_c_int64_t, 5, nuvem, lixo1, lixo2)
-    nuvem = max(0.0_dp, (nuvem - 0.52_dp) * 2.6_dp)
-    nuvem = nuvem * (0.35_dp + 0.65_dp * v)
-    call misturar(r, g, b, 1.0_dp, 0.98_dp, 0.96_dp, min(0.9_dp, nuvem))
+    r = tom(rad(1)); g = tom(rad(2)); b = tom(rad(3))
   end subroutine pixel_ceu
 
   pure function smoothstep_dp(a, b, x) result(s)
@@ -524,9 +988,12 @@ contains
     espec = ggx_d(ndoth, 0.12_dp) * fresnel_schlick(max(0.0_dp, hx * lx + hy * ly + hz * lz), f0_agua()) &
             / max(1.0e-6_dp, 4.0_dp * ndotv) * ndotl
     ! Reflexo do ceu fisico precomputado uma vez por geracao no zenite.
-    r = 0.05_dp + fres * ceu_ref_tom(1) * 6.0_dp + espec * 1.6_dp
-    g = 0.30_dp + fres * ceu_ref_tom(2) * 6.0_dp + espec * 1.5_dp
-    b = 0.48_dp + fres * ceu_ref_tom(3) * 6.0_dp + espec * 1.2_dp
+    r = 0.05_dp + fres * ceu_ref_tom(1) * 18.0_dp + espec * 1.6_dp
+    g = 0.30_dp + fres * ceu_ref_tom(2) * 18.0_dp + espec * 1.5_dp
+    b = 0.48_dp + fres * ceu_ref_tom(3) * 18.0_dp + espec * 1.2_dp
+    r = r * (0.82_dp + 0.36_dp * detalhe)
+    g = g * (0.82_dp + 0.36_dp * detalhe)
+    b = b * (0.82_dp + 0.36_dp * detalhe)
     r = r * (0.55_dp + 0.45_dp * ndotl)
     g = g * (0.55_dp + 0.45_dp * ndotl)
     b = b * (0.55_dp + 0.45_dp * ndotl)
@@ -669,10 +1136,27 @@ end module ishtar_nucleo
 function ishtar_versao() bind(C, name="ishtar_versao") result(v)
   use, intrinsic :: iso_c_binding, only: c_int
   integer(c_int) :: v
-  v = 2_c_int
+  v = 3_c_int
 end function ishtar_versao
 
-! Retorna 0 em sucesso, 1 dimensao invalida, 2 tipo desconhecido.
+! Retorna 0 em sucesso, 1 dimensao invalida, 2 tipo desconhecido,
+! 3 genero de nuvem desconhecido. genero 0 e sem nuvem, 1 a 10 sao
+! os generos da tabela, na ordem documentada no nucleo.
+function ishtar_gerar_nuvem(tipo, semente, largura, altura_px, tempo, &
+                            sol_elev, sol_azim, genero, saida) &
+    bind(C, name="ishtar_gerar_nuvem") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_float, c_ptr
+  use ishtar_nucleo, only: gerar
+  integer(c_int), value :: tipo, largura, altura_px, genero
+  integer(c_int64_t), value :: semente
+  real(c_float), value :: tempo, sol_elev, sol_azim
+  type(c_ptr), value :: saida
+  integer(c_int) :: status
+  call gerar(tipo, semente, largura, altura_px, tempo, sol_elev, &
+             sol_azim, genero, saida, status)
+end function ishtar_gerar_nuvem
+
+! Compatibilidade com a ABI anterior: cumulus, genero 9.
 function ishtar_gerar(tipo, semente, largura, altura_px, tempo, sol_elev, sol_azim, saida) &
     bind(C, name="ishtar_gerar") result(status)
   use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_float, c_ptr
@@ -682,7 +1166,8 @@ function ishtar_gerar(tipo, semente, largura, altura_px, tempo, sol_elev, sol_az
   real(c_float), value :: tempo, sol_elev, sol_azim
   type(c_ptr), value :: saida
   integer(c_int) :: status
-  call gerar(tipo, semente, largura, altura_px, tempo, sol_elev, sol_azim, saida, status)
+  call gerar(tipo, semente, largura, altura_px, tempo, sol_elev, &
+             sol_azim, 9_c_int, saida, status)
 end function ishtar_gerar
 
 ! Campos do Enki: n, mundo e mar em metros, cinco campos f32 n*n e
