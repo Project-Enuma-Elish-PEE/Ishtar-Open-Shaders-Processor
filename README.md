@@ -31,9 +31,24 @@ da mesma C ABI, nao verificado: a maquina de medicao nao tem GPU.
 - `src/lib.rs`: mecanismo Rust. Fila, cache por chave completa, chamada
   ao Fortran, pacote de transmissao cru ou comprimido sem perda e
   adaptador dos campos do Enki.
-- `src/main.rs`: comandos `amostras`, `smoke` e `bench`.
-- `java/IshtarPreview.java`: preview Swing sem dependencias, Java 17 ou
-  maior.
+- `src/main.rs`: comandos `gerar` (um pedido com tipo, seed, tamanho,
+  tempo e sol, com linhas PROGRESS como o motor do Enki), `tipos` e
+  `params` para a interface montar combo e aba Avancado, mais
+  `amostras`, `smoke` e `bench`. Faixas conferidas no binario tambem,
+  interface nao e fronteira de confianca.
+- `java/IshtarPreview.java`: interface de gerador Swing sem
+  dependencias, Java 17 ou maior, no padrao do launcher do Enki,
+  porque a Ishtar e um gerador como o Enki: toolbar com Gerar, Gerar
+  amostras, Bench, Parar e Salvar config, configuracoes a esquerda
+  com secoes (tipo, seed aleatoria, tamanho, tempo da agua com
+  animacao, elevacao e azimute do sol), campos que o tipo nao usa
+  desabilitados ao vivo, preview ao vivo ao mudar parametro, abas
+  Gerador, Amostras e Avancado, tabela de amostras com filtro,
+  selecao, apagar com confirmacao e limpar antigos, console com
+  fonte ajustavel e teto de linhas, barra de status com progresso,
+  processo assincrono que nao trava a janela, config persistida em
+  `ishtar.properties`, validacao do executavel antes de gerar e
+  arrastar `.png` para dentro da janela.
 
 ## Geradores
 
@@ -94,7 +109,7 @@ ferramenta, nao API existente do Temenanki.
 Um comando so:
 
 ```
-./run.sh          compila, gera as amostras e abre o preview Java
+./run.sh          compila, gera as amostras e abre a interface de gerador
 ./run.sh smoke    compila e roda o smoke headless, sem janela
 ```
 
@@ -118,7 +133,7 @@ cargo build --release
 ./target/release/ishtar smoke
 ./target/release/ishtar amostras amostras
 OMP_NUM_THREADS=1 ./target/release/ishtar bench
-cd java && javac -d out IshtarPreview.java && java -cp out IshtarPreview ../amostras
+cd java && javac -d out IshtarPreview.java && java -cp out IshtarPreview ../target/release/ishtar ../amostras
 ```
 
 Se o gfortran estiver fora do PATH, aponte `GFORTRAN` para o binario e
@@ -188,7 +203,10 @@ no servidor com `OMP_NUM_THREADS` variando.
 - GPU desenhada e nao verificada, sem hardware nesta maquina.
 - Compressao propria simples, pior que PNG ou zstd de verdade. Serve
   para o pacote nao viajar cru enquanto o formato final nao fecha.
-- Preview Java conferido headless com 5 amostras. Janela Swing nao foi
+- Interface de gerador conferida headless gerando os quatro tipos
+  pelo comando `gerar`, 256x256, ceu em 16,07 ms, agua em 9,28 ms,
+  iluminacao em 8,75 ms e tipo em 7,60 ms, PNGs lidos e olhados.
+  Janela Swing nao foi
   aberta na maquina de medicao, que nao tem display.
 - Campos do Enki conferidos com grade sintetica de resposta conhecida,
   nao com um `World` real gerado pelo Enki.

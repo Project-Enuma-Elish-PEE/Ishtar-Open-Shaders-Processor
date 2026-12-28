@@ -274,14 +274,145 @@ fn comando_bench() -> i32 {
     0
 }
 
+/// Um pedido so, do jeito que a interface de gerador chama:
+/// ishtar gerar --tipo agua --seed 7 --w 512 --h 512 --tempo 3
+///              --sol-elev 0.65 --sol-azim 0.7 --out saida.png
+/// Emite linhas PROGRESS fracao etapa, como o motor do Enki, para a
+/// interface mostrar barra sem poluir o console.
+fn comando_gerar(args: &[String]) -> i32 {
+    let mut tipo = Tipo::Agua;
+    let mut pedido = Pedido::novo(tipo, 7, 512, 512);
+    let mut out = PathBuf::from("saida.png");
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        let num = |v: &str| v.parse::<f32>().unwrap_or(f32::NAN);
+        match args[i].as_str() {
+            "--tipo" => match Tipo::de_nome(&v) {
+                Some(t) => tipo = t,
+                None => {
+                    eprintln!("tipo desconhecido {v} (ceu|agua|iluminacao|tipo)");
+                    return 2;
+                }
+            },
+            "--seed" => pedido.semente = v.parse().unwrap_or(7),
+            "--w" => pedido.largura = v.parse().unwrap_or(0),
+            "--h" => pedido.altura = v.parse().unwrap_or(0),
+            "--tempo" => pedido.tempo = num(&v),
+            "--sol-elev" => pedido.sol_elev = num(&v),
+            "--sol-azim" => pedido.sol_azim = num(&v),
+            "--out" => out = PathBuf::from(&v),
+            outro => {
+                eprintln!("opcao desconhecida {outro}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    pedido.tipo = tipo;
+    // as mesmas faixas que a interface impoe nos spinners, conferidas
+    // aqui tambem: interface nao e fronteira de confianca
+    let faixa = |nome: &str, x: f32, min: f32, max: f32| -> Result<(), String> {
+        if x.is_finite() && (min..=max).contains(&x) {
+            Ok(())
+        } else {
+            Err(format!("{nome} fora da faixa {min}..{max}: {x}"))
+        }
+    };
+    let validacao = faixa("tempo", pedido.tempo, 0.0, 3600.0)
+        .and_then(|_| faixa("sol-elev", pedido.sol_elev, -0.2, 1.6))
+        .and_then(|_| faixa("sol-azim", pedido.sol_azim, 0.0, 6.2832));
+    if let Err(e) = validacao {
+        eprintln!("{e}");
+        return 2;
+    }
+    if !(16..=4096).contains(&pedido.largura) || !(16..=4096).contains(&pedido.altura) {
+        eprintln!(
+            "tamanho fora da faixa 16..4096: {}x{}",
+            pedido.largura, pedido.altura
+        );
+        return 2;
+    }
+    println!("PROGRESS 0.10 gerando {}", tipo.nome());
+    let textura = match gerar(pedido) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("falha gerando {}: {e}", tipo.nome());
+            return 1;
+        }
+    };
+    println!("PROGRESS 0.80 escrevendo {}", out.display());
+    if let Some(pai) = out.parent() {
+        if !pai.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(pai);
+        }
+    }
+    if let Err(e) = escrever_png(&textura, &out) {
+        eprintln!("falha escrevendo {}: {e}", out.display());
+        return 1;
+    }
+    let pacote = textura.serializar();
+    let comprimido = textura.serializar_comprimido();
+    println!("PROGRESS 1.00 pronto");
+    println!(
+        "{} {}x{} semente {} tempo {:.2} sol {:.2}/{:.2} geracao {:.2} ms pacote {} bytes comprimido {} bytes hash {:016x}",
+        out.display(),
+        textura.pedido.largura,
+        textura.pedido.altura,
+        textura.pedido.semente,
+        textura.pedido.tempo,
+        textura.pedido.sol_elev,
+        textura.pedido.sol_azim,
+        textura.tempo_geracao.as_secs_f64() * 1000.0,
+        pacote.len(),
+        comprimido.len(),
+        fnv1a64(&textura.rgba),
+    );
+    0
+}
+
+/// Lista os geradores para a interface montar o combo, como o
+/// `enki species` monta o da aba Natureza: nome|descricao.
+fn comando_tipos() -> i32 {
+    for (nome, desc) in [
+        ("ceu", "Ceu: espalhamento Rayleigh e Mie com disco solar"),
+        ("agua", "Agua: ondas com dispersao, Fresnel e especular GGX"),
+        ("iluminacao", "Iluminacao: tipo com BRDF difusa de Lambert"),
+        ("tipo", "Tipo: classificacao procedural de bioma"),
+    ] {
+        println!("{nome}|{desc}");
+    }
+    0
+}
+
+/// Parametros do gerador para a aba Avancado da interface, no formato
+/// do `enki params`: grupo|chave|tipo|padrao.
+fn comando_params() -> i32 {
+    for linha in [
+        "geracao|seed|inteiro|7",
+        "geracao|largura|inteiro|512",
+        "geracao|altura|inteiro|512",
+        "agua|tempo|decimal|0.0",
+        "sol|sol_elev|decimal|0.9",
+        "sol|sol_azim|decimal|0.7",
+    ] {
+        println!("{linha}");
+    }
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let codigo = match args.get(1).map(|s| s.as_str()) {
         Some("amostras") => comando_amostras(args.get(2).map(|s| s.as_str()).unwrap_or("amostras")),
+        Some("gerar") => comando_gerar(&args[2..]),
+        Some("tipos") => comando_tipos(),
+        Some("params") => comando_params(),
         Some("smoke") => comando_smoke(),
         Some("bench") => comando_bench(),
         _ => {
-            eprintln!("uso: ishtar amostras [dir] | smoke | bench");
+            eprintln!("uso: ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R] [--sol-azim R] [--out saida.png]");
+            eprintln!("     ishtar amostras [dir] | tipos | params | smoke | bench");
             2
         }
     };

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Ishtar Open Shaders-Processor: comando unico para rodar.
 #
-#   ./run.sh          compila, gera as amostras e abre o preview Java
+#   ./run.sh          compila, gera as amostras e abre a interface de gerador
 #   ./run.sh smoke    compila e roda o smoke headless, sem janela
 #
 # Detecta Rust, Java 17 ou maior e gfortran com OpenMP. Se faltar
@@ -142,4 +142,4 @@ fi
 ./target/release/ishtar amostras amostras
 mkdir -p java/out
 "$JAVAC_BIN" -d java/out java/IshtarPreview.java
-exec "$JAVA_BIN" -cp java/out IshtarPreview amostras
+exec "$JAVA_BIN" -cp java/out IshtarPreview "$RAIZ/target/release/ishtar" amostras
