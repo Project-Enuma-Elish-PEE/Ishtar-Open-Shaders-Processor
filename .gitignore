@@ -1,0 +1,4 @@
+/target
+java/out
+*.mod
+*.o
