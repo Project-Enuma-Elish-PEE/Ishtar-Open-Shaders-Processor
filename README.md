@@ -91,9 +91,26 @@ ferramenta, nao API existente do Temenanki.
 
 ## Build, validacao e uso
 
-Pre-requisitos: Rust, gfortran com OpenMP e, para o preview, Java 17 ou
-maior. O build usa `-fwrapv` porque o hash de ruido depende de overflow
-de inteiro com sinal definido.
+Um comando so:
+
+```
+./run.sh          compila, gera as amostras e abre o preview Java
+./run.sh smoke    compila e roda o smoke headless, sem janela
+```
+
+O `run.sh` detecta Rust, Java 17 ou maior e gfortran com OpenMP. Se
+faltar gfortran, ele baixa uma toolchain portatil para
+`~/.cache/enuma-elish/toolchain`, sem sudo e sem tocar no sistema:
+micromamba do micro.mamba.pm e gfortran do conda-forge, cerca de
+200 MB de download no linux-64, uma vez so, reaproveitada depois e
+compartilhada com o EET. Para mudar o lugar, aponte `ENUMA_TOOLCHAIN`
+para outra pasta. Linux e macOS, x86_64 e arm64; no Windows, use WSL
+ou instale o gfortran na mao. Rust e Java o script so detecta, nao
+instala.
+
+Caminho manual de reserva. Pre-requisitos: Rust, gfortran com OpenMP
+e, para o preview, Java 17 ou maior. O build usa `-fwrapv` porque o
+hash de ruido depende de overflow de inteiro com sinal definido.
 
 ```
 cargo build --release
