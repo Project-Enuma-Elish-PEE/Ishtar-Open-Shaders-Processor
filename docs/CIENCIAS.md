@@ -163,6 +163,30 @@ Adaptacoes declaradas, sem mudar formula:
 - Ruido de valor trilinear e Worley com tres deslocamentos derivados
   de um hash por celula. A realizacao do ruido e escolha de
   implementacao, as formulas de combinacao sao as dos calculos.
+- Forma de algodao no ruido G, ajuste de 2026-12-28 a pedido de
+  Mateus, que leu a amostra como bolinhas e nao algodao espatifado.
+  Diagnostico: Worley e celular, com peso 0,5 e escala isotropica
+  cada celula vira uma esfera de densidade, e o perfil cumulo
+  empilha as esferas. O ajuste e so realizacao de ruido e escala:
+  peso do Worley cai para 0,38 no perfil plano, 0,28 no Cb e 0,22
+  no cumulo, coordenadas anisotropicas esticam na horizontal e
+  achatam na vertical, o fBm ganha deformacao de dominio de 2
+  oitavas, a borda ganha erosao fina de 2 oitavas proporcional a
+  (1-n) e a media e o contraste sao recalibrados para a cobertura
+  C da tabela continuar valendo. Tabela dos generos, perfil, limiar
+  1-C, sigma, fase, iluminacao e integracao continuam os calculos
+  dos especialistas, sem mudanca. Variantes medidas em amostra
+  512x256 semente 7: A, peso baixo sem recalibracao, afinou o
+  cumulus ate quase sumir. B, recalibracao unica, fechou Cb e
+  stratocumulus. C, recalibracao por perfil, foi a escolhida pela
+  amostra olhada e pela metrica simples de borda suave contra
+  nucleo duro na metade do ceu do panorama, que caiu de 11,31 para
+  8,94 no cumulus e de 11,37 para 8,30 no cumulonimbus, com nucleo
+  mais presente. A metrica e fraca, mistura ceu claro do horizonte
+  com borda de nuvem, entao ela apoia e nao decide. Comparacao
+  visual em `amostras/comparacao-algodao.png`. Limite: stratocumulus
+  continua camada quase uniforme, como antes, e o topo do panorama
+  estica a nuvem do zenite pela projecao equiretangular.
 - Sem espalhamento multiplo da atmosfera, so o simples com sombra da
   Terra e ozonio. Na nuvem, as tres ordens da formula de luz.
 

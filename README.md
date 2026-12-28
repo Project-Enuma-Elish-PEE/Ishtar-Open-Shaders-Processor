@@ -290,6 +290,22 @@ threads no teste feito. O ganho paralelo nesta VM e ruidoso por cota de
 CPU compartilhada, entao nenhum speedup paralelo e prometido aqui. Meça
 no servidor com `OMP_NUM_THREADS` variando.
 
+## Forma da nuvem, algodao em vez de bolinha
+
+Ajuste de 2026-12-28 a pedido de Mateus: o ruido G lia como
+bolinhas porque Worley e celular e tinha peso 0,5 em escala
+isotropica. A realizacao agora usa menos Worley por perfil,
+anisotropia horizontal e vertical, deformacao de dominio e erosao
+de borda, com media e contraste recalibrados para a cobertura da
+tabela continuar valendo. Formulas dos especialistas intactas,
+detalhe e variantes medidas em docs/CIENCIAS.md. Antes e depois
+lado a lado em `amostras/comparacao-algodao.png`, cumulus,
+cumulonimbus, altocumulus e stratocumulus regerados e olhados.
+Custo medido no mesmo caminho, gerar cumulus 512x256 um thread
+nesta VM AMD EPYC com AVX-512 disponivel e cota compartilhada:
+986 ms antes, mediana de 3 em 1.167 ms depois, cerca de 18 por
+cento a mais, geracao server-side com cache.
+
 ## Limites honestos
 
 - Base auditavel, nao nivel Haruna. Ela provavelmente vai mudar limiares

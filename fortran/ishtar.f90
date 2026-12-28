@@ -436,16 +436,25 @@ contains
   pure function fbm3(x, y, z, semente, canal) result(v)
     real(dp), intent(in) :: x, y, z
     integer(c_int64_t), intent(in) :: semente, canal
-    real(dp) :: v, amp, escala
+    real(dp) :: v
+    v = fbm3_n(x, y, z, semente, canal, 5)
+  end function fbm3
+
+  pure function fbm3_n(x, y, z, semente, canal, oitavas) result(v)
+    real(dp), intent(in) :: x, y, z
+    integer(c_int64_t), intent(in) :: semente, canal
+    integer, intent(in) :: oitavas
+    real(dp) :: v, amp, escala, soma
     integer :: n
-    v = 0.0_dp; amp = 0.5_dp; escala = 1.0_dp
-    do n = 0, 4
+    v = 0.0_dp; amp = 0.5_dp; escala = 1.0_dp; soma = 0.0_dp
+    do n = 0, oitavas - 1
       v = v + amp * ruido3(x * escala, y * escala, z * escala, &
                            semente, canal + int(n, c_int64_t))
+      soma = soma + amp
       amp = amp * 0.5_dp; escala = escala * 2.0_dp
     end do
-    v = v / 0.96875_dp
-  end function fbm3
+    v = v / soma
+  end function fbm3_n
 
   pure function worley3(x, y, z, semente, canal) result(v)
     real(dp), intent(in) :: x, y, z
@@ -490,9 +499,51 @@ contains
     q = [(x - tempo * 0.01_dp) / escala(1), h / escala(2), z / escala(3)]
     select case (ruido)
     case (2)
-      f = fbm3(q(1), q(2), q(3), semente, 71_c_int64_t)
-      w = worley3(q(1), q(2), q(3), semente, 83_c_int64_t)
-      n = 0.5_dp * f + 0.5_dp * (1.0_dp - w)
+      ! Realizacao do ruido G, ajuste de forma de 2026-12-28 a pedido
+      ! de Mateus: a mistura original 0,5 fBm + 0,5 (1-Worley) em
+      ! escala isotropica lia como bolinhas, porque Worley e celular
+      ! e cada celula vira uma esfera de densidade. Algodao
+      ! espatifado pede menos Worley, anisotropia com esticamento
+      ! horizontal e achatamento vertical, deformacao de dominio no
+      ! fBm e erosao fina nas bordas. As formulas dos especialistas
+      ! nao mudam: tabela de generos, perfil, limiar de cobertura,
+      ! sigma_ext, fase e integracao continuam os deles. O que muda
+      ! e a realizacao do ruido, escolha de implementacao declarada.
+      ! Generos de perfil plano mantem grao mais marcado, cumulo e
+      ! Cb achatam mais.
+      block
+        real(dp) :: qg(3), warp, detalhe, peso_w, erosao
+        if (perfil == 1) then
+          qg = [0.85_dp * q(1), 0.90_dp * q(2), 0.85_dp * q(3)]
+          peso_w = 0.38_dp; erosao = 0.08_dp
+        else if (perfil == 3) then
+          ! Cb e torre: achata menos que cumulo para nao fechar o ceu.
+          qg = [0.70_dp * q(1), 0.85_dp * q(2), 0.70_dp * q(3)]
+          peso_w = 0.28_dp; erosao = 0.12_dp
+        else
+          qg = [0.52_dp * q(1), 0.62_dp * q(2), 0.52_dp * q(3)]
+          peso_w = 0.22_dp; erosao = 0.16_dp
+        end if
+        warp = fbm3_n(0.45_dp * qg(1), 0.45_dp * qg(2), &
+                    0.45_dp * qg(3), semente, 97_c_int64_t, 2)
+        f = fbm3(qg(1) + 1.1_dp * (warp - 0.5_dp), qg(2), &
+                 qg(3) + 0.7_dp * (warp - 0.5_dp), semente, 71_c_int64_t)
+        w = worley3(qg(1), qg(2), qg(3), semente, 83_c_int64_t)
+        n = (1.0_dp - peso_w) * f + peso_w * (1.0_dp - w)
+        detalhe = fbm3_n(3.1_dp * qg(1), 2.3_dp * qg(2), &
+                       3.1_dp * qg(3), semente, 103_c_int64_t, 2)
+        n = n - erosao * detalhe * (1.0_dp - n)
+        ! Recalibra media e contraste da realizacao para a cobertura
+        ! da tabela continuar valendo: sem isso menos Worley e a
+        ! erosao derrubam a cauda acima do limiar 1-C.
+        if (perfil == 1) then
+          n = 0.475_dp + 1.00_dp * (n - 0.462_dp)
+        else if (perfil == 3) then
+          n = 0.475_dp + 1.05_dp * (n - 0.455_dp)
+        else
+          n = 0.475_dp + 1.22_dp * (n - 0.448_dp)
+        end if
+      end block
     case (3)
       f = fbm3(0.5_dp * q(1), 0.5_dp * q(2), 0.5_dp * q(3), semente, 97_c_int64_t)
       n = fbm3(q(1) + 2.0_dp * f, q(2), q(3), semente, 71_c_int64_t)**2
