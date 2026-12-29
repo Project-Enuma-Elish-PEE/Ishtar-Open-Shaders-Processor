@@ -677,6 +677,24 @@ quadro seguinte cancelar a conclusao sem piscar. Interface
 compilada com JDK 21 nesta VM; janela nao aberta aqui, sem
 display.
 
+## Cache por balde de tempo 0.11.2
+
+Correcao do relogio do simulador relatado por Mateus em
+2026-12-29, velocidade 86400 e nuvem parada as 12h: a parte da
+Ishtar e a chave do cache do mecanismo. TempoAtmosferico ganhou
+estado_s, segundos simulados ja aplicados ao estado do nucleo
+por quem mantem o relogio, e a chave usa o estado em balde de
+60 s simulados. Sem isso, ou o cache devolvia o ceu anterior com
+a nuvem ja deslocada pelo vento, ou cada pedido acelerado era
+uma entrada nova. Sol entra na chave em balde de 0,25 grau,
+tempo de animacao em balde de 0,05 s e astronomia com t em
+balde de 1 min simulado e fase em 1/1440 de volta, tudo
+declarado. O cache do mecanismo ganhou teto de 128 texturas,
+despejando tudo ao passar, igual ao cache de sombra do EET:
+relogio acelerado nao cresce a memoria a sessao inteira. Smoke
+confere acerto dentro do balde, ceu novo com estado avancado
+1 h simulada e o teto com 200 pedidos.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.

@@ -158,6 +158,13 @@ pub struct TempoAtmosferico {
     pub dt_sim: f64,
     /// Cobertura comeca no alvo e deslocamento zera.
     pub reiniciar: bool,
+    /// Segundos simulados ja aplicados ao estado do nucleo por
+    /// quem mantem o relogio, somados a cada aplicacao. Entra na
+    /// chave do cache em balde de 60 s simulados, declarado: sem
+    /// isso o cache devolvia o ceu de antes com a nuvem ja
+    /// deslocada pelo vento, e com o dt exato na chave cada
+    /// pedido do relogio acelerado era uma entrada nova.
+    pub estado_s: f64,
 }
 
 impl TempoAtmosferico {
@@ -166,7 +173,7 @@ impl TempoAtmosferico {
             temp_c: 25.0, ur: [0.6, 0.5, 0.4], gama: [6.5, 6.5, 6.5],
             cape: 200.0, subida: 0.0, inversao: false,
             vento: [[4.0, 1.0], [8.0, 2.0], [15.0, 3.0]],
-            dt_sim: 0.0, reiniciar: true,
+            dt_sim: 0.0, reiniciar: true, estado_s: 0.0,
         };
         match nome {
             "convectivo" => Some(TempoAtmosferico {
@@ -202,7 +209,8 @@ impl TempoAtmosferico {
          self.vento[0][1].to_bits(), self.vento[1][0].to_bits(),
          self.vento[1][1].to_bits(), self.vento[2][0].to_bits(),
          self.vento[2][1].to_bits(), self.dt_sim.to_bits(),
-         self.reiniciar as u64, 0, 0]
+         self.reiniciar as u64,
+         (self.estado_s / 60.0).round() as i64 as u64, 0]
     }
 }
 
@@ -525,9 +533,17 @@ impl Astronomia {
 
     fn chave_bits(&self) -> [u64; 104] {
         let mut bits = [0u64; 104];
+        // Tempo quantizado na chave, declarado: t em balde de
+        // 1 min simulado e fase de rotacao em 1/1440 de volta.
+        // Relogio acelerado muda t a cada pedido; sem balde o
+        // cache nunca acertava e crescia sem teto, e 1 min de
+        // ceu nao muda pixel de forma visivel.
+        let t_q = (self.t_dias * 1440.0).round() / 1440.0;
+        let fase_q = (self.fase_rotacao_rad / std::f64::consts::TAU * 1440.0)
+            .round() / 1440.0 * std::f64::consts::TAU;
         let mut valores = vec![
-            self.t_dias, self.latitude_rad, self.inclinacao_eixo_rad,
-            self.dia_horas, self.fase_rotacao_rad,
+            t_q, self.latitude_rad, self.inclinacao_eixo_rad,
+            self.dia_horas, fase_q,
         ];
         self.orbita_planeta.vetor(&mut valores);
         valores.extend([
@@ -744,14 +760,20 @@ impl Pedido {
         }
     }
     fn chave(&self) -> Chave {
+        // Sol em balde de 0,25 grau e tempo de animacao em balde
+        // de 0,05 s, declarados, mesma receita do cache de sombra
+        // do EET: relogio andando devagar acerta o cache em vez
+        // de gerar textura nova a cada pedido, e o pixel dentro
+        // do balde e o mesmo para o olho.
+        let balde_sol = 0.25f32.to_radians();
         Chave {
             tipo: self.tipo,
             semente: self.semente,
             largura: self.largura,
             altura: self.altura,
-            tempo: self.tempo.to_bits(),
-            sol_elev: self.sol_elev.to_bits(),
-            sol_azim: self.sol_azim.to_bits(),
+            tempo: ((self.tempo / 0.05).round() as i64) as u32,
+            sol_elev: ((self.sol_elev / balde_sol).round() as i64) as u32,
+            sol_azim: ((self.sol_azim / balde_sol).round() as i64) as u32,
             genero_nuvem: self.genero_nuvem,
             tempo_atm: self.tempo_atm.map(|t| t.chave_bits()),
             astronomia: self.astronomia.map(|a| a.chave_bits()),
@@ -918,6 +940,13 @@ impl Mecanismo {
         }
         self.faltas += 1;
         let textura = gerar(pedido)?;
+        // Teto declarado de 128 texturas: relogio acelerado gera
+        // chave nova a cada balde de tempo e o cache nao pode
+        // crescer a sessao inteira. Despeja tudo ao passar do
+        // teto, igual ao cache de sombra do EET.
+        if self.cache.len() >= 128 {
+            self.cache.clear();
+        }
         self.cache.insert(chave, textura.clone());
         Ok((textura, false))
     }

@@ -534,6 +534,43 @@ fn comando_smoke() -> i32 {
             &format!("transicao 10 min Cu {:.3} St {:.3}", cob[8], cob[7]),
             cob[8] > 0.15 && cob[7] > 0.4,
         );
+        // Cache por balde de tempo: sol mexendo 0,1 grau e estado
+        // atmosferico dentro do balde de 60 s acertam o cache;
+        // estado avancado 1 h simulada fura e gera ceu novo, que
+        // era o relogio acelerado devolvendo a nuvem parada.
+        let mut mecanismo = Mecanismo::novo();
+        let mut pedido = Pedido::novo(Tipo::Ceu, 7, 192, 96);
+        pedido.sol_elev = 0.8727;
+        pedido.sol_azim = 0.7;
+        pedido.genero_nuvem = GeneroNuvem::Tempo;
+        let mut atm = TempoAtmosferico::preset("convectivo").unwrap();
+        atm.reiniciar = false;
+        pedido.tempo_atm = Some(atm);
+        let (a, cache_a) = mecanismo.atender(pedido).unwrap();
+        pedido.sol_elev += 0.1f32.to_radians();
+        if let Some(t) = &mut pedido.tempo_atm { t.estado_s = 20.0; }
+        let (_, cache_b) = mecanismo.atender(pedido).unwrap();
+        if let Some(t) = &mut pedido.tempo_atm {
+            t.estado_s = 3600.0;
+            t.dt_sim = 3600.0;
+        }
+        let (c, cache_c) = mecanismo.atender(pedido).unwrap();
+        checar(
+            &format!("cache por balde de tempo, estado avancado gera ceu novo {}", fnv1a64(&c.rgba) != fnv1a64(&a.rgba)),
+            !cache_a && cache_b && !cache_c && c.rgba != a.rgba,
+        );
+        // Teto do cache: 200 pedidos de agua em tempos distintos
+        // nao passam de 128 texturas guardadas.
+        let mut mecanismo = Mecanismo::novo();
+        for k in 0..200 {
+            let mut pedido = Pedido::novo(Tipo::Agua, 7, 64, 64);
+            pedido.tempo = k as f32;
+            let _ = mecanismo.atender(pedido).unwrap();
+        }
+        checar(
+            &format!("teto do cache do mecanismo {} itens", mecanismo.itens_cache()),
+            mecanismo.itens_cache() <= 128,
+        );
     }
 
     // Astronomia: presets com efemeride conhecida, render
