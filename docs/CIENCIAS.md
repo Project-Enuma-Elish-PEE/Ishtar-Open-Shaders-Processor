@@ -461,6 +461,134 @@ em 11 dias de verao convectivo e de METAR de superficie
 sem perfil vertical: URc medio e alto, Gamma, CAPE, subida
 e inversao nao sao identificaveis nessa fonte.
 
+## Astronomia, orbitas e astros atras do ceu
+
+Receita trazida por Mateus em 2026-12-29 de amigos especialistas,
+credito generico sem identificar ninguem. Exagero artistico
+declarado sobre a fisica, no mesmo espirito do preset de ceu
+colorido existente, que continua valendo por cima. Sem
+astronomia definida no pedido, o ceu e o de antes, um sol so
+pela elevacao e azimute, sem custo novo medido no caminho.
+
+Orbitas de Kepler do planeta e dos sois em torno do baricentro
+e das luas em torno do planeta, configuraveis ate 4 sois e 4
+luas:
+
+```
+M = 2 pi (t - t0)/P
+E - e sen E = M, Newton a partir de M + e sen M
+r = a (1 - e cos E)
+nu = 2 atan(sqrt((1+e)/(1-e)) tan(E/2)), forma estavel em atan2
+rotacao do planeta theta = 2 pi t/Tdia + fase
+```
+
+Referencial inercial equatorial com y no polo do planeta.
+Inclinacao do eixo entra na inclinacao da orbita do planeta ao
+plano equatorial, latitude e rotacao dao a base local leste,
+cima e sul do panorama. Direcao, distancia, intensidade, cor,
+raio angular, fase e eclipse de cada corpo saem em
+`definir_astronomia` no Rust para o EET iluminar e sombrear com
+a mesma efemeride que desenha o ceu.
+
+Varios sois somam na atmosfera e na nuvem, cada um com direcao,
+cor de Planck e intensidade E proporcional a L/r^2 normalizada
+para E igual a 20 com L igual a 1 a 1 UA, a escala do ceu
+existente. Par apertado e segundo sol distante sao so
+parametros de orbita e luminosidade. O preset `dois-sois` usa
+par apertado com a igual a 0,18 UA para cada sol, periodo de
+56 dias, fases opostas e planeta a 1,35 UA.
+
+Luas sao esferas iluminadas por todos os sois,
+L = albedo/pi soma E max(0, N.s), raio angular asin(R/distancia),
+fase pela geometria sol, planeta e lua e eclipse pela area de
+sobreposicao dos discos, que desconta a intensidade do sol
+eclipsado. Sombra do planeta na lua pela separacao ao ponto
+antissolar contra o raio angular do planeta visto da lua, com
+penumbra suave. Detalhe de superficie da lua por fBm e escala
+dos discos de sol e lua no panorama sao exagero artistico
+declarado: disco real some num panorama de ceu inteiro.
+
+Estrelas: 9000 uniformes na esfera por hash deterministico da
+semente, magnitude m = 6,5 + 2 log10(rand) com piso declarado
+em menos 1,5, fluxo proporcional a 10^(-0,4 m), temperatura de
+3000 a 30000 K com maioria fria por T = 3000 + 27000 u^3 e cor
+de Planck em 610, 550 e 465 nm,
+B proporcional a lambda^-5/(exp(hc/(lambda k T)) - 1),
+dessaturada por mistura com branco declarada para estrela fraca
+nao virar pontilhado laranja.
+
+Galaxia integrada ao longo do raio a partir de observador a
+8 kpc do centro, declarado:
+
+```
+rho = exp(-r/2,6) exp(-|z|/0,3)
+      (1 + 0,8 cos(2 (theta - ln r/tan 13 graus))), r e z em kpc
+poeira com transmitancia exp(-tau), tau acumulado de disco fino
+modulado por ruido
+```
+
+Halo difuso somado a densidade e exagero artistico declarado,
+sem ele a faixa sai fina demais no panorama, medido na amostra.
+A densidade da receita continua em `galaxia_densidade`,
+validada como passada. Nebulosas sao tres esferas integradas
+frente a tras,
+rho = max(0, fbm3(p + fbm3(p)) - 0,5) exp(-|p|^2/R^2) com a
+escala do envelope declarada no codigo, L += T cor rho ds e
+T *= exp(-kappa rho ds), cores de hidrogenio vermelho, oxigenio
+verde azulado e reflexao azul.
+
+Galaxia, nebulosa e estrelas moram em panorama equiretangular
+inercial em cache de quatro entradas com despejo do menos
+usado, chave completa de semente, tamanho, ganhos e numero de
+estrelas, teto de 1024 de largura declarado. Rotacao, latitude
+e tempo nao entram na chave: o fundo e inercial e quem gira e a
+amostragem. Composicao atras da atmosfera e da nuvem existentes:
+
+```
+L = Lceu + Tatm Tnuvem Lastros
+```
+
+com Tatm da integral da atmosfera na direcao e Tnuvem da marcha
+da nuvem, produto entre generos no modo tempo. Nuvem opaca
+zera os astros. De dia o fundo de estrelas, galaxia e nebulosa
+some por exposicao, fator 0,004/(0,004 + luminancia do zenite),
+sem apagar disco de sol nem lua. Morro do horizonte continua
+ocluindo tudo atras dele.
+
+Presets: `noite-limpa`, `dois-sois`, `lua-cheia`, `galaxia` e
+`por-do-sol-lua`, cada um com tempo e fase de rotacao escolhidos
+para a cena declarada no nome. Amostras em
+`amostras/astronomia/`, olhadas uma a uma. Cores fortes, claras
+e chamativas a pedido de Mateus em 2026-12-29 para a Haruna:
+saturacao e contraste altos na apresentacao do ceu todo, azul
+vivo, sol amarelo e vermelho fortes, galaxia e nebulosa
+coloridas e lua clara, apresentacao declarada depois da
+radiancia validada. ISHTAR_CEU_FISICO=1 desliga o exagero
+inteiro, com disco no raio real, cor de Planck pura no disco e
+fundo atenuado.
+
+Validacao: Kepler circular e excentrico com e igual a 0,5 e
+0,9 contra E conhecido, residuo abaixo de 1e-12, periastro e
+afastro, rotacao e base local, fase de lua cheia, nova e quarto
+exatas nas geometrias, eclipse total, nenhum, anular e parcial
+contra area conhecida, magnitude com razao 100 em 5 magnitudes,
+Planck a 3000, 5778 e 30000 K contra os valores da formula,
+irradiancia L/r^2, densidade da galaxia no braco, dia
+escondendo estrela por exposicao com incremento abaixo de 0,03
+contra 1 a noite, composicao com nuvem opaca zerando os astros
+exatamente e efemeride integrada com lua nova eclipsando 94,3
+por cento do disco e intensidade caindo na mesma fracao.
+
+Limites: orbitas de dois corpos sem perturbacao mutua, sois e
+planeta em torno do baricentro sem resolver massa de verdade,
+lua nao ilumina nuvem nem terreno, estrela nao e atenuada pela
+poeira da galaxia, nebulosa em esfera declarada e nao campo
+livre, e a apresentacao artistica do ceu satura o fundo como
+satura o resto. Perguntas para os amigos e para a Haruna:
+escala dos discos e ganhos do fundo no nivel dela, lua
+iluminando a nuvem e o terreno, e se a efemeride vira relogio
+do mundo no Temenanki ou continua parametro do pedido.
+
 ## O que a Haruna provavelmente vai querer mudar
 
 - Limiares e cores de bioma contra o `biomes.rs` dela.

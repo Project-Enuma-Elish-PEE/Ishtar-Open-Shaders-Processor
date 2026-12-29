@@ -578,6 +578,91 @@ EET, Java compilando. Janela e quadro 3D nao verificados
 nesta VM, sem display nem GPU: a prova e compilacao,
 smoke, validacao e amostras offscreen olhadas uma a uma.
 
+## Astronomia 0.10.0
+
+Receita trazida por Mateus em 2026-12-29 de amigos
+especialistas, credito generico sem identificar ninguem.
+Exagero artistico declarado sobre a fisica, preset de ceu
+colorido existente preservado por cima. Sem astronomia no
+pedido, o ceu e o de antes, um sol pela elevacao e azimute.
+
+Orbitas de Kepler configuraveis do planeta e de ate 4 sois em
+torno do baricentro e de ate 4 luas em torno do planeta,
+rotacao 2 pi t/Tdia com inclinacao de eixo e latitude. Varios
+sois somam na atmosfera e na nuvem, cada um com direcao, cor de
+Planck em 610, 550 e 465 nm e intensidade E proporcional a
+L/r^2. Luas esferas iluminadas L = albedo/pi soma E max(0, N.s),
+com fase, eclipse de discos descontando o sol e sombra do
+planeta. Estrelas 9000 uniformes, m = 6,5 + 2 log10(rand),
+fluxo 10^(-0,4 m), temperatura de 3000 a 30000 K maioria fria.
+Galaxia rho = exp(-r/2,6) exp(-|z|/0,3) com bracos de passo
+13 graus e poeira exp(-tau), nebulosa volumetrica com cores de
+hidrogenio, oxigenio e reflexao, tudo em panorama inercial em
+cache de quatro entradas. Composicao L = Lceu + Tatm Tnuvem
+Lastros atras da atmosfera e da nuvem existentes, fundo
+sumindo de dia por exposicao. Equacoes, adaptacoes e limites
+em docs/CIENCIAS.md.
+
+API Rust para o EET consumir: `Astronomia` com `Orbita`,
+`SolAstro` e `LuaAstro` configuraveis, `Astronomia::preset`
+com `noite-limpa`, `dois-sois`, `lua-cheia`, `galaxia` e
+`por-do-sol-lua`, campo `astronomia` no `Pedido` entrando na
+chave completa do cache, `definir_astronomia` devolvendo
+`EstadoAstronomia` com direcao, elevacao, azimute, distancia,
+intensidade ja descontado o eclipse, cor, raio angular, fase e
+sombra de cada corpo, mais `cache_panorama_astros`. CLI:
+`gerar --astronomia preset` com sobrescrita `--astro-t`,
+`--astro-fase`, `--astro-lat` e ganhos do fundo, `astronomia
+--preset nome` imprimindo o estado da efemeride sem
+renderizar, `astronomia-presets` para a interface e
+`amostras-astronomia` gerando as quatro amostras com tempos e
+cache medidos. Interface Java com secao de astronomia, combo de
+preset, sobrescrita de tempo e fase e sliders do sol
+desabilitados quando a efemeride manda no ceu. Janela nao
+aberta nesta VM, sem display: compilacao com JDK 27 e headless
+conferidos.
+
+Amostras em `amostras/astronomia/`, 1024x512, olhadas uma a
+uma: noite limpa com lua em quarto e faixa da galaxia,
+por do sol com lua em cirrus, dois sois em cirrus com os dois
+discos no brilho e galaxia com faixa diagonal e nebulosas.
+Validacao Fortran com 14 checagens novas de astronomia, Kepler
+circular e excentrico com residuo abaixo de 1e-12, fase cheia
+nova e quarto, eclipse de discos contra area conhecida,
+magnitude razao 100 em 5 magnitudes, Planck a 3000, 5778 e
+30000 K, dia escondendo estrela por exposicao, composicao com
+nuvem opaca zerando os astros e eclipse integrado de 94,3 por
+cento com intensidade caindo junto. Smoke com presets,
+separacao dos dois sois de 0,206 rad, lua cheia fase 0,965,
+cache do panorama e nuvem opaca escondendo os astros com
+diferenca maxima de 3 em 255 nas bordas da camada.
+
+Cores fortes, claras e chamativas a pedido de Mateus em
+2026-12-29, rindo, para a Haruna ficar feliz: saturacao e
+contraste altos na apresentacao do ceu todo, azul vivo, sol
+amarelo e vermelho fortes no nascer e por, galaxia e nebulosa
+coloridas e lua clara, tudo apresentacao declarada sobre a
+fisica sem lavar numero validado. ISHTAR_CEU_FISICO=1 desliga
+o exagero inteiro, inclusive disco no raio real, cor de Planck
+pura e fundo atenuado, conferido na amostra fisica da galaxia
+contra a artistica.
+
+Tempos nesta VM, um thread OpenMP, amostras 1024x512:
+noite limpa 1,24 s, por do sol com lua em cirrus 2,95 s, dois
+sois em cirrus 3,90 s e galaxia 1,35 s, primeira geracao de
+cada preset pagando o panorama inercial do fundo. Repeticao
+pelo cache do mecanismo em 0,17 ms e galaxia com fase girada
+em 644 ms vindo do cache do panorama, sem refazer a
+integracao do fundo. Hashes das amostras iguais com 1 e 4
+threads OpenMP nesta maquina.
+
+Limites: orbitas de dois corpos sem perturbacao, lua nao
+ilumina nuvem nem terreno, estrela sem atenuacao da poeira da
+galaxia, escala dos discos e ganhos do fundo sao exagero
+declarado para a Haruna e os amigos calibrarem, e o estado da
+astronomia mora no nucleo como o tempo atmosferico, entao
+gerar e serial pelo mecanismo.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.

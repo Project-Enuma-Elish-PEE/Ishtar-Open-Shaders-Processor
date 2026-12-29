@@ -929,6 +929,168 @@ program validacao
                 e1, 1.0e-12_dp)
   end block
 
+  ! Astronomia da receita dos amigos de Mateus, credito generico:
+  ! Kepler, fase, eclipse, magnitude, Planck, exposicao e
+  ! composicao contra casos conhecidos calculados a mao.
+  block
+    real(dp) :: e1, pos(3), r_orb, nu, cor(3), cor2(3)
+    real(dp) :: l_ceu(3), l_total(3), l_noite(3)
+    real(dp) :: params(39), estado(28)
+    integer :: st, conta
+    ! Kepler circular: E igual a M e quarto de orbita em nu pi/2.
+    e1 = abs(kepler_e(1.234_dp, 0.0_dp) - 1.234_dp)
+    call orbita_posicao(2.0_dp, 0.0_dp, 100.0_dp, 0.0_dp, 0.0_dp, &
+                        0.0_dp, 0.0_dp, 25.0_dp, pos, r_orb, nu)
+    e1 = e1 + abs(r_orb - 2.0_dp) + abs(nu - PI / 2.0_dp) + &
+         abs(pos(1)) + abs(pos(3) + 2.0_dp)
+    call checar("Kepler circular E=M, r e nu conhecidos", e1, 1.0e-12_dp)
+    ! Kepler excentrico conhecido: E igual a 1 com e 0,5 da
+    ! M igual a 1 - 0,5 sen 1. Residuo e E recuperado.
+    block
+      real(dp) :: m_anom, e_anom
+      m_anom = 1.0_dp - 0.5_dp * sin(1.0_dp)
+      e_anom = kepler_e(m_anom, 0.5_dp)
+      e1 = abs(e_anom - 0.5_dp * sin(e_anom) - m_anom) + &
+           abs(e_anom - 1.0_dp)
+      m_anom = 2.0_dp - 0.9_dp * sin(2.0_dp)
+      e_anom = kepler_e(m_anom, 0.9_dp)
+      e1 = e1 + abs(e_anom - 0.9_dp * sin(e_anom) - m_anom) + &
+           abs(e_anom - 2.0_dp)
+    end block
+    write(*,'(a,es12.5)') "  Kepler excentrico residuo mais erro: ", e1
+    call checar("Kepler excentrico e=0,5 e 0,9 residuo", e1, 1.0e-12_dp)
+    ! Periastro e afastro: r igual a a(1-e) e a(1+e).
+    call orbita_posicao(1.0_dp, 0.5_dp, 100.0_dp, 0.0_dp, 0.0_dp, &
+                        0.0_dp, 0.0_dp, 0.0_dp, pos, r_orb, nu)
+    e1 = abs(r_orb - 0.5_dp)
+    call orbita_posicao(1.0_dp, 0.5_dp, 100.0_dp, 0.0_dp, 0.0_dp, &
+                        0.0_dp, 0.0_dp, 50.0_dp, pos, r_orb, nu)
+    e1 = e1 + abs(r_orb - 1.5_dp)
+    call checar("orbita excentrica periastro e afastro", e1, 1.0e-12_dp)
+    ! Rotacao e base local: sol no zenite do equador com rotacao
+    ! zero e no oeste um quarto de dia depois.
+    block
+      real(dp) :: leste(3), cima(3), sul(3), local(3)
+      call base_local(0.0_dp, 0.0_dp, leste, cima, sul)
+      local = [dot_product([1.0_dp, 0.0_dp, 0.0_dp], leste), &
+               dot_product([1.0_dp, 0.0_dp, 0.0_dp], cima), &
+               dot_product([1.0_dp, 0.0_dp, 0.0_dp], sul)]
+      e1 = abs(local(1)) + abs(local(2) - 1.0_dp) + abs(local(3))
+      call base_local(0.0_dp, rotacao_planeta(0.25_dp, 24.0_dp, &
+                      0.0_dp), leste, cima, sul)
+      local = [dot_product([1.0_dp, 0.0_dp, 0.0_dp], leste), &
+               dot_product([1.0_dp, 0.0_dp, 0.0_dp], cima), &
+               dot_product([1.0_dp, 0.0_dp, 0.0_dp], sul)]
+      e1 = e1 + abs(local(1) + 1.0_dp) + abs(local(2))
+    end block
+    call checar("rotacao 2 pi t/Tdia e base local", e1, 1.0e-12_dp)
+    ! Fase da lua nas tres geometrias.
+    e1 = abs(fase_lua_fracao([0.0_dp, 1.0_dp, 0.0_dp], &
+             [0.0_dp, -1.0_dp, 0.0_dp]) - 1.0_dp)
+    e1 = e1 + abs(fase_lua_fracao([0.0_dp, 1.0_dp, 0.0_dp], &
+             [0.0_dp, 1.0_dp, 0.0_dp]))
+    e1 = e1 + abs(fase_lua_fracao([1.0_dp, 0.0_dp, 0.0_dp], &
+             [0.0_dp, 1.0_dp, 0.0_dp]) - 0.5_dp)
+    call checar("fase lua cheia nova e quarto", e1, 1.0e-14_dp)
+    ! Eclipse de discos: total, nenhum, anular de raio metade e
+    ! parcial de circulos unitarios com separacao 1, fracao
+    ! (2 acos(1/2) - sqrt(3)/2)/pi igual a 0,391002.
+    e1 = abs(eclipse_disco(0.0_dp, 0.00465_dp, 0.005_dp) - 1.0_dp)
+    e1 = e1 + abs(eclipse_disco(0.02_dp, 0.00465_dp, 0.0045_dp))
+    e1 = e1 + abs(eclipse_disco(0.0_dp, 0.01_dp, 0.005_dp) - 0.25_dp)
+    e1 = e1 + abs(eclipse_disco(1.0_dp, 1.0_dp, 1.0_dp) - &
+                  0.39100221895577075_dp)
+    call checar("eclipse discos total nenhum anular parcial", &
+                e1, 1.0e-12_dp)
+    ! Magnitude e fluxo: 5 magnitudes sao fator 100, amostra da
+    ! receita nos extremos.
+    e1 = abs(fluxo_magnitude(0.0_dp) / fluxo_magnitude(5.0_dp) - &
+             100.0_dp) / 100.0_dp
+    e1 = e1 + abs(magnitude_amostra(1.0_dp) - 6.5_dp)
+    e1 = e1 + abs(magnitude_amostra(0.01_dp) - 2.5_dp)
+    call checar("magnitude fluxo razao 100 em 5 mag", e1, 1.0e-12_dp)
+    ! Planck conhecido: 3000 K vermelho dominante com B/R 0,3346,
+    ! 5778 K quase branco e 30000 K azul dominante com R/B 0,3888.
+    call cor_planck(3000.0_dp, cor)
+    call cor_planck(30000.0_dp, cor2)
+    e1 = abs(cor(1) - 1.0_dp) + abs(cor(3) - 0.3346_dp) + &
+         abs(cor2(3) - 1.0_dp) + abs(cor2(1) - 0.3888_dp)
+    call cor_planck(5778.0_dp, cor)
+    e1 = e1 + abs(cor(1) - 0.9306_dp) + abs(cor(2) - 0.9943_dp)
+    write(*,'(a,3f8.4)') "  Planck 5778 K RGB: ", cor
+    call checar("Planck cor conhecida 3000 5778 30000 K", e1, 2.0e-3_dp)
+    ! Irradiancia L/r^2 na escala do ceu.
+    e1 = abs(irradiancia_sol(1.0_dp, 1.0_dp) - 20.0_dp)
+    e1 = e1 + abs(irradiancia_sol(2.0_dp, 2.0_dp) - 10.0_dp)
+    e1 = e1 + abs(irradiancia_sol(0.55_dp, 1.4761_dp) - &
+                  20.0_dp * 0.55_dp / 1.4761_dp**2)
+    call checar("irradiancia sol L sobre r quadrado", e1, 1.0e-12_dp)
+    ! Galaxia da receita no braco: r 2,6 kpc, z 0 e theta do
+    ! maximo do cosseno dao exp(-1) vezes 1,8.
+    e1 = abs(galaxia_densidade(2.6_dp, 0.0_dp, &
+             log(2.6_dp) / tan(13.0_dp * PI / 180.0_dp)) - &
+             0.6621829941085963_dp)
+    if (galaxia_densidade(2.6_dp, 1.5_dp, 0.0_dp) >= &
+        galaxia_densidade(2.6_dp, 0.0_dp, 0.0_dp)) e1 = e1 + 1.0_dp
+    call checar("galaxia densidade receita e queda em z", e1, 1.0e-12_dp)
+    ! Dia esconde estrela por exposicao e noite mostra: mesmo
+    ! fundo de estrela brilhante sobre ceu de dia e de noite.
+    l_ceu = [0.0828_dp, 0.1704_dp, 0.3592_dp]
+    e1 = exposicao_fundo(0.2126_dp * l_ceu(1) + 0.7152_dp * &
+         l_ceu(2) + 0.0722_dp * l_ceu(3))
+    write(*,'(a,f8.4,a,f8.4)') "  exposicao fundo dia: ", e1, &
+      " noite: ", exposicao_fundo(0.0_dp)
+    call compor_astros(l_ceu, [1.0_dp, 1.0_dp, 1.0_dp], 1.0_dp, &
+                       [1.0_dp, 1.0_dp, 1.0_dp], &
+                       [0.0_dp, 0.0_dp, 0.0_dp], 0.0_dp, e1, l_total)
+    call compor_astros([0.0_dp, 0.0_dp, 0.0_dp], &
+                       [1.0_dp, 1.0_dp, 1.0_dp], 1.0_dp, &
+                       [1.0_dp, 1.0_dp, 1.0_dp], &
+                       [0.0_dp, 0.0_dp, 0.0_dp], 0.0_dp, &
+                       exposicao_fundo(0.0_dp), l_noite)
+    e1 = maxval(l_total - l_ceu)
+    if (e1 > 0.03_dp) e1 = e1 + 1.0_dp
+    e1 = e1 + abs(l_noite(1) - 1.0_dp)
+    call checar("dia esconde estrela por exposicao", e1, 0.031_dp)
+    ! Composicao com nuvem opaca zera os astros exatamente e lua
+    ! opaca cobre o fundo.
+    call compor_astros(l_ceu, [0.5_dp, 0.5_dp, 0.5_dp], 0.0_dp, &
+                       [2.0_dp, 2.0_dp, 2.0_dp], &
+                       [3.0_dp, 3.0_dp, 3.0_dp], 0.0_dp, 1.0_dp, &
+                       l_total)
+    e1 = maxval(abs(l_total - l_ceu))
+    call compor_astros(l_ceu, [1.0_dp, 1.0_dp, 1.0_dp], 1.0_dp, &
+                       [2.0_dp, 2.0_dp, 2.0_dp], &
+                       [0.25_dp, 0.25_dp, 0.25_dp], 1.0_dp, 1.0_dp, &
+                       l_total)
+    e1 = e1 + maxval(abs(l_total - l_ceu - 0.25_dp))
+    call checar("composicao nuvem opaca zera astros", e1, 1.0e-14_dp)
+    ! Efemeride integrada: lua entre planeta e sol em t igual a
+    ! 0 eclipsa 94,5 por cento do disco e a intensidade cai na
+    ! mesma fracao. Layout do vetor igual ao da ABI.
+    params = 0.0_dp
+    params(1:5) = [0.0_dp, 0.0_dp, 0.409_dp, 24.0_dp, 0.0_dp]
+    params(6:12) = [1.0_dp, 0.0_dp, 365.25_dp, 0.0_dp, 0.0_dp, &
+                    0.0_dp, 0.0_dp]
+    params(13:20) = [1.0_dp, 1.0_dp, 9000.0_dp, 1.0_dp, &
+                     0.055_dp, 0.38_dp, 4.0_dp, 6.0_dp]
+    params(21:30) = [0.0_dp, 0.0_dp, 365.25_dp, 0.0_dp, 0.0_dp, &
+                     0.0_dp, 0.0_dp, 1.0_dp, 5778.0_dp, 696000.0_dp]
+    params(31:39) = [384400.0_dp, 0.0_dp, 27.32_dp, -13.66_dp, &
+                     0.0_dp, 0.0_dp, 0.0_dp, 1737.0_dp, 0.14_dp]
+    call definir_astronomia(params, 39, st)
+    call estado_astronomia(estado, 28, conta)
+    write(*,'(a,i0,a,f8.4,a,f8.3,a,f8.4)') "  eclipse integrado conta ", &
+      conta, " fracao ", estado(16), " intensidade ", estado(11), &
+      " fase lua ", estado(24)
+    e1 = abs(estado(16) - 0.945_dp)
+    if (st /= 0 .or. conta /= 28) e1 = e1 + 1.0_dp
+    if (estado(11) > 1.5_dp) e1 = e1 + 1.0_dp
+    if (estado(24) > 0.01_dp) e1 = e1 + 1.0_dp
+    call checar("efemeride eclipse integrado e lua nova", e1, 0.01_dp)
+    call limpar_astronomia()
+  end block
+
   if (falhas == 0) then
     write(*,'(a)') "validacao: tudo passou"
   else

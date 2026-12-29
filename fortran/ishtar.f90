@@ -29,7 +29,7 @@
 module ishtar_nucleo
   use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_float, c_double, &
        c_ptr, c_f_pointer, c_loc
-  use, intrinsic :: iso_fortran_env, only: real64
+  use, intrinsic :: iso_fortran_env, only: real64, real32
   implicit none
   private
   public :: gerar, gerar_campos, superficie_agua, gerar_normal_agua
@@ -56,6 +56,12 @@ module ishtar_nucleo
   public :: cobertura_estado, deslocamento_estado
   public :: ruido_azul_pixel, jitter_quadro, acumular_temporal
   public :: fase_nuvem_ordem, topo_convectivo_km, amostras_acumulacao
+  public :: kepler_e, orbita_posicao, rotacao_planeta, base_local
+  public :: fase_lua_fracao, eclipse_disco, fluxo_magnitude
+  public :: magnitude_amostra, cor_planck, irradiancia_sol
+  public :: exposicao_fundo, compor_astros, galaxia_densidade
+  public :: definir_astronomia, limpar_astronomia, astronomia_ativa
+  public :: estado_astronomia, cache_panorama_astros
   public :: N_GENEROS
   public :: dp
 
@@ -130,6 +136,78 @@ module ishtar_nucleo
   integer, parameter :: LUT_NMU = 257
   real(dp), save :: lut_tau(3, LUT_NH, LUT_NMU)
   logical, save :: lut_pronta = .false.
+  ! Astronomia, receita trazida por Mateus de amigos especialistas
+  ! em 2026-12-29, credito generico sem identificacao. Orbitas de
+  ! Kepler do planeta e dos sois em torno do baricentro, luas em
+  ! torno do planeta, rotacao com inclinacao de eixo e latitude.
+  ! Exagero artistico declarado sobre a fisica, como o preset de
+  ! ceu colorido: discos de sol e lua ampliados por escala
+  ! configuravel, fluxo de estrela e ganhos de galaxia e nebulosa
+  ! em unidades da radiancia do ceu existente. Fundo de estrelas,
+  ! galaxia e nebulosa mora em panorama equiretangular inercial
+  ! em cache: rotacao do planeta so muda a amostragem, nao refaz
+  ! a integracao. Sem astronomia definida, o ceu e o de antes,
+  ! um sol so pela elevacao e azimute do pedido.
+  integer, parameter :: ASTRO_MAX_SOIS = 4
+  integer, parameter :: ASTRO_MAX_LUAS = 4
+  real(dp), parameter :: UA_KM = 149597870.7_dp
+  logical, save :: astro_ativo = .false.
+  real(dp), save :: astro_t_dias = 0.0_dp
+  real(dp), save :: astro_lat = 0.0_dp
+  real(dp), save :: astro_incl_eixo = 0.409_dp
+  real(dp), save :: astro_dia_horas = 24.0_dp
+  real(dp), save :: astro_fase_rot = 0.0_dp
+  real(dp), save :: astro_rotacao = 0.0_dp
+  real(dp), save :: astro_planeta(7) = 0.0_dp
+  integer, save :: astro_n_sois = 0
+  integer, save :: astro_n_luas = 0
+  integer, save :: astro_n_estrelas = 9000
+  ! Sois: orbita a e P t0 incl nodo argp, luminosidade relativa,
+  ! temperatura K e raio km. a em UA, P e t0 em dias.
+  real(dp), save :: astro_sois(10, ASTRO_MAX_SOIS) = 0.0_dp
+  ! Luas: orbita com a em km, raio km e albedo.
+  real(dp), save :: astro_luas(9, ASTRO_MAX_LUAS) = 0.0_dp
+  real(dp), save :: astro_ganho_estrelas = 1.0_dp
+  real(dp), save :: astro_ganho_galaxia = 0.035_dp
+  real(dp), save :: astro_ganho_nebulosa = 0.8_dp
+  real(dp), save :: astro_escala_disco_sol = 4.0_dp
+  real(dp), save :: astro_escala_disco_lua = 6.0_dp
+  real(dp), save :: astro_exposicao = 1.0_dp
+  ! Modo fisico ISHTAR_CEU_FISICO=1 desliga o exagero tambem na
+  ! astronomia: disco no raio real, cor de Planck pura e fundo
+  ! atenuado. Lido uma vez por gerar, nao por pixel.
+  logical, save :: astro_fisico = .false.
+  integer(c_int64_t), save :: astro_semente = 7_c_int64_t
+  ! Estado calculado em definir_astronomia, direcoes locais no
+  ! panorama do ceu: x leste, y cima, z sul.
+  real(dp), save :: sol_dir_local(3, ASTRO_MAX_SOIS) = 0.0_dp
+  real(dp), save :: sol_dist_ua(ASTRO_MAX_SOIS) = 1.0_dp
+  real(dp), save :: sol_irrad_bruta(ASTRO_MAX_SOIS) = 0.0_dp
+  real(dp), save :: sol_irrad(ASTRO_MAX_SOIS) = 0.0_dp
+  real(dp), save :: sol_cor(3, ASTRO_MAX_SOIS) = 1.0_dp
+  real(dp), save :: sol_raio_ang(ASTRO_MAX_SOIS) = 0.0_dp
+  real(dp), save :: sol_eclipse(ASTRO_MAX_SOIS) = 0.0_dp
+  real(dp), save :: lua_dir_local(3, ASTRO_MAX_LUAS) = 0.0_dp
+  real(dp), save :: lua_dist_km(ASTRO_MAX_LUAS) = 1.0_dp
+  real(dp), save :: lua_raio_ang(ASTRO_MAX_LUAS) = 0.0_dp
+  real(dp), save :: lua_fase(ASTRO_MAX_LUAS) = 0.0_dp
+  real(dp), save :: lua_sombra(ASTRO_MAX_LUAS) = 0.0_dp
+  ! Panorama inercial do fundo, RGB em real32, cache de quatro
+  ! entradas com despejo do menos usado: alternar preset de dia
+  ! e de noite nao refaz a integracao a cada troca.
+  type :: pano_slot
+    real(real32), allocatable :: dados(:, :, :)
+    integer :: w = 0
+    integer :: h = 0
+    integer(c_int64_t) :: semente = -1_c_int64_t
+    real(dp) :: chave(4) = -1.0_dp
+    integer :: uso = 0
+  end type pano_slot
+  type(pano_slot), save :: astro_panos(4)
+  integer, save :: astro_pano_atual = 0
+  integer, save :: astro_pano_relogio = 0
+  integer, save :: astro_pano_acertos = 0
+  integer, save :: astro_pano_faltas = 0
   ! Dominio fisico da textura de agua e profundidade, escolha artistica.
   real(dp), parameter :: AGUA_LADO_M = 64.0_dp
   real(dp), parameter :: AGUA_PROF_M = 20.0_dp
@@ -930,25 +1008,762 @@ contains
     if (np == 0) seg = 0.0_dp
   end subroutine segmentos_camada
 
+  ! ================= Astronomia =================
+  ! Equacoes da receita dos amigos de Mateus, credito generico.
+  ! Referencial inercial equatorial: y e o polo norte do planeta,
+  ! x e z o plano equatorial. Orbita prograde gira de x para -z
+  ! vista do polo. Direcao local do panorama: x leste, y cima,
+  ! z sul, a mesma convencao de elevacao e azimute do ceu.
+
+  ! Kepler: M = 2 pi (t - t0)/P, E - e sen E = M por Newton,
+  ! r = a (1 - e cos E) e nu pela forma estavel em atan2,
+  ! equivalente a 2 atan(sqrt((1+e)/(1-e)) tan(E/2)).
+  pure function kepler_e(anomalia_media, excentricidade) result(e_anom)
+    real(dp), intent(in) :: anomalia_media, excentricidade
+    real(dp) :: e_anom, m, e, delta
+    integer :: i
+    e = max(0.0_dp, min(0.95_dp, excentricidade))
+    m = modulo(anomalia_media + PI, 2.0_dp * PI) - PI
+    if (e < 0.8_dp) then
+      e_anom = m + e * sin(m)
+    else
+      e_anom = PI
+    end if
+    do i = 1, 60
+      delta = (e_anom - e * sin(e_anom) - m) / (1.0_dp - e * cos(e_anom))
+      e_anom = e_anom - delta
+      if (abs(delta) < 1.0e-15_dp) exit
+    end do
+  end function kepler_e
+
+  ! Posicao orbital no referencial inercial. a na unidade de quem
+  ! chama, UA para planeta e sois e km para luas. Periodo e t0 em
+  ! dias, angulos em radianos: inclinacao ao plano equatorial,
+  ! nodo e argumento do periastro.
+  pure subroutine orbita_posicao(a, e, periodo, t0, incl, nodo, argp, &
+                                 t, pos, r, nu)
+    real(dp), intent(in) :: a, e, periodo, t0, incl, nodo, argp, t
+    real(dp), intent(out) :: pos(3), r, nu
+    real(dp) :: m_anom, e_anom, xp, yp
+    real(dp) :: n_dir(3), m_dir(3), q_dir(3), p_dir(3), qq_dir(3)
+    m_anom = 2.0_dp * PI * (t - t0) / max(periodo, 1.0e-9_dp)
+    e_anom = kepler_e(m_anom, e)
+    r = a * (1.0_dp - e * cos(e_anom))
+    nu = 2.0_dp * atan2(sqrt(1.0_dp + e) * sin(0.5_dp * e_anom), &
+                        sqrt(max(0.0_dp, 1.0_dp - e)) * cos(0.5_dp * e_anom))
+    xp = r * cos(nu); yp = r * sin(nu)
+    n_dir = [cos(nodo), 0.0_dp, -sin(nodo)]
+    m_dir = [-sin(nodo), 0.0_dp, -cos(nodo)]
+    q_dir = cos(incl) * m_dir + sin(incl) * [0.0_dp, 1.0_dp, 0.0_dp]
+    p_dir = cos(argp) * n_dir + sin(argp) * q_dir
+    qq_dir = -sin(argp) * n_dir + cos(argp) * q_dir
+    pos = xp * p_dir + yp * qq_dir
+  end subroutine orbita_posicao
+
+  ! Rotacao do planeta: 2 pi t/Tdia mais a fase declarada.
+  pure function rotacao_planeta(t_dias, dia_horas, fase) result(theta)
+    real(dp), intent(in) :: t_dias, dia_horas, fase
+    real(dp) :: theta
+    theta = 2.0_dp * PI * t_dias * 24.0_dp / max(dia_horas, 0.1_dp) + fase
+  end function rotacao_planeta
+
+  ! Base local leste, cima e sul no referencial inercial, para a
+  ! latitude e a rotacao dadas. A inclinacao do eixo entra na
+  ! inclinacao da orbita do planeta ao plano equatorial, entao a
+  ! declinacao do sol varia com a estacao sem termo extra.
+  pure subroutine base_local(lat, rotacao, leste, cima, sul)
+    real(dp), intent(in) :: lat, rotacao
+    real(dp), intent(out) :: leste(3), cima(3), sul(3)
+    real(dp) :: meridiano(3), norte(3)
+    meridiano = [cos(rotacao), 0.0_dp, -sin(rotacao)]
+    leste = [-sin(rotacao), 0.0_dp, -cos(rotacao)]
+    cima = cos(lat) * meridiano + sin(lat) * [0.0_dp, 1.0_dp, 0.0_dp]
+    norte = -sin(lat) * meridiano + cos(lat) * [0.0_dp, 1.0_dp, 0.0_dp]
+    sul = -norte
+  end subroutine base_local
+
+  pure function direcao_local(dir_inercial, lat, rotacao) result(local)
+    real(dp), intent(in) :: dir_inercial(3), lat, rotacao
+    real(dp) :: local(3), leste(3), cima(3), sul(3)
+    call base_local(lat, rotacao, leste, cima, sul)
+    local = [dot_product(dir_inercial, leste), &
+             dot_product(dir_inercial, cima), &
+             dot_product(dir_inercial, sul)]
+  end function direcao_local
+
+  pure function direcao_inercial(dir_local, lat, rotacao) result(inercial)
+    real(dp), intent(in) :: dir_local(3), lat, rotacao
+    real(dp) :: inercial(3), leste(3), cima(3), sul(3)
+    call base_local(lat, rotacao, leste, cima, sul)
+    inercial = dir_local(1) * leste + dir_local(2) * cima + &
+               dir_local(3) * sul
+  end function direcao_inercial
+
+  ! Irradiancia de um sol a distancia r em UA: E proporcional a
+  ! L/r^2, normalizada para E_SOL com L igual a 1 e r igual a 1,
+  ! a mesma escala da atmosfera existente.
+  pure function irradiancia_sol(luminosidade, dist_ua) result(irrad)
+    real(dp), intent(in) :: luminosidade, dist_ua
+    real(dp) :: irrad
+    irrad = E_SOL * max(luminosidade, 0.0_dp) / &
+            max(dist_ua, 0.01_dp)**2
+  end function irradiancia_sol
+
+  ! Cor de Planck nos canais 610, 550 e 465 nm da receita,
+  ! B proporcional a lambda^-5/(exp(hc/(lambda k T)) - 1),
+  ! normalizada pelo maior canal. hc/k em nm K.
+  pure subroutine cor_planck(temp_k, cor)
+    real(dp), intent(in) :: temp_k
+    real(dp), intent(out) :: cor(3)
+    real(dp), parameter :: LAMBDA(3) = [610.0_dp, 550.0_dp, 465.0_dp]
+    real(dp) :: t, x
+    integer :: c
+    t = max(800.0_dp, min(60000.0_dp, temp_k))
+    do c = 1, 3
+      x = 1.438776877e7_dp / (LAMBDA(c) * t)
+      cor(c) = LAMBDA(c)**(-5) / (exp(min(x, 60.0_dp)) - 1.0_dp)
+    end do
+    cor = cor / maxval(cor)
+  end subroutine cor_planck
+
+  ! Magnitude amostrada da receita: m = 6,5 + 2 log10(rand), com
+  ! rand em (0,1] e piso de magnitude declarado para a cauda.
+  pure function magnitude_amostra(rand) result(m)
+    real(dp), intent(in) :: rand
+    real(dp) :: m
+    m = 6.5_dp + 2.0_dp * log10(max(rand, 1.0e-5_dp))
+    m = max(m, -1.5_dp)
+  end function magnitude_amostra
+
+  ! Fluxo relativo da magnitude: F proporcional a 10^(-0,4 m).
+  pure function fluxo_magnitude(m) result(f)
+    real(dp), intent(in) :: m
+    real(dp) :: f
+    f = 10.0_dp**(-0.4_dp * m)
+  end function fluxo_magnitude
+
+  ! Fracao iluminada da lua vista do planeta: cheia oposta ao
+  ! sol, nova na direcao do sol e quarto perpendicular.
+  pure function fase_lua_fracao(dir_lua, dir_sol) result(f)
+    real(dp), intent(in) :: dir_lua(3), dir_sol(3)
+    real(dp) :: f
+    f = 0.5_dp * (1.0_dp - max(-1.0_dp, min(1.0_dp, &
+                   dot_product(dir_lua, dir_sol))))
+  end function fase_lua_fracao
+
+  ! Fracao da area do disco do sol coberta pelo disco da lua,
+  ! discos planos de raios angulares dados e separacao angular
+  ! entre centros, aproximacao de angulo pequeno declarada.
+  pure function eclipse_disco(separacao, raio_sol, raio_lua) result(f)
+    real(dp), intent(in) :: separacao, raio_sol, raio_lua
+    real(dp) :: f, d, a1, a2, a3
+    d = abs(separacao)
+    if (raio_sol <= 0.0_dp .or. raio_lua <= 0.0_dp) then
+      f = 0.0_dp
+    else if (d >= raio_sol + raio_lua) then
+      f = 0.0_dp
+    else if (d <= abs(raio_lua - raio_sol)) then
+      if (raio_lua >= raio_sol) then
+        f = 1.0_dp
+      else
+        f = (raio_lua / raio_sol)**2
+      end if
+    else
+      a1 = raio_sol**2 * acos(max(-1.0_dp, min(1.0_dp, &
+           (d * d + raio_sol**2 - raio_lua**2) / (2.0_dp * d * raio_sol))))
+      a2 = raio_lua**2 * acos(max(-1.0_dp, min(1.0_dp, &
+           (d * d + raio_lua**2 - raio_sol**2) / (2.0_dp * d * raio_lua))))
+      a3 = 0.5_dp * sqrt(max(0.0_dp, (-d + raio_sol + raio_lua) * &
+           (d + raio_sol - raio_lua) * (d - raio_sol + raio_lua) * &
+           (d + raio_sol + raio_lua)))
+      f = (a1 + a2 - a3) / (PI * raio_sol**2)
+    end if
+    f = max(0.0_dp, min(1.0_dp, f))
+  end function eclipse_disco
+
+  ! Exposicao do fundo: de dia a radiancia do zenite e ordens de
+  ! grandeza acima da estrela fraca e o fundo some na exposicao
+  ! do ceu, sem apagar sol nem lua, que nao passam por aqui.
+  pure function exposicao_fundo(lum_zenite) result(f)
+    real(dp), intent(in) :: lum_zenite
+    real(dp) :: f
+    f = 0.004_dp / (0.004_dp + max(lum_zenite, 0.0_dp))
+  end function exposicao_fundo
+
+  ! Composicao da receita: L = Lceu + Tatm Tnuvem Lastros, com o
+  ! fundo exposto e ocluido pela lua e os corpos opacos por cima.
+  ! Nuvem opaca, Tnuvem igual a 0, zera os astros exatamente.
+  pure subroutine compor_astros(l_ceu, t_atm, t_nuvem, l_fundo, &
+                                l_corpos, cobertura_lua, exposicao, &
+                                l_total)
+    real(dp), intent(in) :: l_ceu(3), t_atm(3), t_nuvem
+    real(dp), intent(in) :: l_fundo(3), l_corpos(3)
+    real(dp), intent(in) :: cobertura_lua, exposicao
+    real(dp), intent(out) :: l_total(3)
+    l_total = l_ceu + t_atm * t_nuvem * &
+      ((1.0_dp - cobertura_lua) * exposicao * l_fundo + l_corpos)
+  end subroutine compor_astros
+
+  ! Densidade da galaxia da receita, r e z em kpc: disco
+  ! exponencial com bracos espirais logaritmicos de passo 13
+  ! graus, rho = exp(-r/2,6) exp(-|z|/0,3) (1 + 0,8 cos(2
+  ! (theta - ln r/tan 13 graus))).
+  pure function galaxia_densidade(r_kpc, z_kpc, theta) result(rho)
+    real(dp), intent(in) :: r_kpc, z_kpc, theta
+    real(dp) :: rho, r
+    r = max(r_kpc, 0.05_dp)
+    rho = exp(-r / 2.6_dp) * exp(-abs(z_kpc) / 0.3_dp) * &
+      (1.0_dp + 0.8_dp * cos(2.0_dp * (theta - &
+       log(r) / tan(13.0_dp * PI / 180.0_dp))))
+    rho = max(rho, 0.0_dp)
+  end function galaxia_densidade
+
+  logical function astronomia_ativa()
+    astronomia_ativa = astro_ativo
+  end function astronomia_ativa
+
+  subroutine limpar_astronomia()
+    astro_ativo = .false.
+    astro_n_sois = 0
+    astro_n_luas = 0
+  end subroutine limpar_astronomia
+
+  ! Define a astronomia a partir do vetor achatado da ABI, layout
+  ! versao 1 documentado no Rust: cabecalho de 16 valores, depois
+  ! 10 por sol e 9 por lua. Calcula o estado dos corpos e a
+  ! exposicao do fundo pelo zenite com todos os sois.
+  subroutine definir_astronomia(params, n_params, status)
+    integer, intent(in) :: n_params
+    real(dp), intent(in) :: params(n_params)
+    integer, intent(out) :: status
+    real(dp) :: pos_planeta(3), pos(3), rel(3), r_orb, nu
+    real(dp) :: zenite(3), rad_zenite(3), lum
+    integer :: i, j, base
+    status = 0
+    if (n_params < 16) then
+      status = 1; return
+    end if
+    astro_t_dias = params(1)
+    astro_lat = params(2)
+    astro_incl_eixo = params(3)
+    astro_dia_horas = params(4)
+    astro_fase_rot = params(5)
+    astro_planeta = params(6:12)
+    astro_n_sois = int(params(13))
+    astro_n_luas = int(params(14))
+    astro_n_estrelas = int(params(15))
+    astro_ganho_estrelas = params(16)
+    if (n_params < 16 + 4 + astro_n_sois * 10 + astro_n_luas * 9) then
+      status = 1; return
+    end if
+    astro_ganho_galaxia = params(17)
+    astro_ganho_nebulosa = params(18)
+    astro_escala_disco_sol = params(19)
+    astro_escala_disco_lua = params(20)
+    if (astro_n_sois < 1 .or. astro_n_sois > ASTRO_MAX_SOIS .or. &
+        astro_n_luas < 0 .or. astro_n_luas > ASTRO_MAX_LUAS .or. &
+        astro_planeta(1) <= 0.0_dp .or. astro_planeta(3) <= 0.0_dp .or. &
+        abs(astro_lat) > PI / 2.0_dp .or. astro_dia_horas <= 0.0_dp) then
+      status = 2; return
+    end if
+    astro_sois = 0.0_dp; astro_luas = 0.0_dp
+    do i = 1, astro_n_sois
+      base = 20 + (i - 1) * 10
+      astro_sois(:, i) = params(base + 1:base + 10)
+      if (astro_sois(3, i) <= 0.0_dp .or. astro_sois(8, i) < 0.0_dp) then
+        status = 2; return
+      end if
+    end do
+    do i = 1, astro_n_luas
+      base = 20 + astro_n_sois * 10 + (i - 1) * 9
+      astro_luas(:, i) = params(base + 1:base + 9)
+      if (astro_luas(1, i) <= 0.0_dp .or. astro_luas(3, i) <= 0.0_dp) then
+        status = 2; return
+      end if
+    end do
+    astro_n_estrelas = max(0, min(60000, astro_n_estrelas))
+    astro_rotacao = rotacao_planeta(astro_t_dias, astro_dia_horas, &
+                                    astro_fase_rot)
+    call orbita_posicao(astro_planeta(1), astro_planeta(2), &
+      astro_planeta(3), astro_planeta(4), astro_planeta(5), &
+      astro_planeta(6), astro_planeta(7), astro_t_dias, &
+      pos_planeta, r_orb, nu)
+    do i = 1, astro_n_sois
+      call orbita_posicao(astro_sois(1, i), astro_sois(2, i), &
+        astro_sois(3, i), astro_sois(4, i), astro_sois(5, i), &
+        astro_sois(6, i), astro_sois(7, i), astro_t_dias, pos, r_orb, nu)
+      rel = pos - pos_planeta
+      sol_dist_ua(i) = max(sqrt(dot_product(rel, rel)), 1.0e-6_dp)
+      sol_dir_local(:, i) = direcao_local(rel / sol_dist_ua(i), &
+                                          astro_lat, astro_rotacao)
+      sol_irrad_bruta(i) = irradiancia_sol(astro_sois(8, i), &
+                                           sol_dist_ua(i))
+      call cor_planck(astro_sois(9, i), sol_cor(:, i))
+      sol_raio_ang(i) = asin(min(1.0_dp, astro_sois(10, i) / &
+                                 (sol_dist_ua(i) * UA_KM)))
+      sol_eclipse(i) = 0.0_dp
+    end do
+    do i = 1, astro_n_luas
+      call orbita_posicao(astro_luas(1, i), astro_luas(2, i), &
+        astro_luas(3, i), astro_luas(4, i), astro_luas(5, i), &
+        astro_luas(6, i), astro_luas(7, i), astro_t_dias, pos, r_orb, nu)
+      lua_dist_km(i) = max(sqrt(dot_product(pos, pos)), 1.0_dp)
+      lua_dir_local(:, i) = direcao_local(pos / lua_dist_km(i), &
+                                          astro_lat, astro_rotacao)
+      lua_raio_ang(i) = asin(min(1.0_dp, astro_luas(8, i) / &
+                                 lua_dist_km(i)))
+      lua_fase(i) = fase_lua_fracao(lua_dir_local(:, i), &
+                                    sol_dir_local(:, 1))
+      ! Sombra do planeta na lua: separacao ao ponto antissolar
+      ! contra o raio angular do planeta visto da lua, penumbra
+      ! suave entre umbra e borda. Raio do planeta declarado
+      ! 6371 km, o mesmo R_TERRA da atmosfera em km.
+      block
+        real(dp) :: sep, raio_planeta
+        sep = acos(max(-1.0_dp, min(1.0_dp, &
+              -dot_product(lua_dir_local(:, i), sol_dir_local(:, 1)))))
+        raio_planeta = asin(min(1.0_dp, R_TERRA / lua_dist_km(i)))
+        lua_sombra(i) = 1.0_dp - suavizar3( &
+          max(raio_planeta - sol_raio_ang(1), 0.0_dp), &
+          raio_planeta + sol_raio_ang(1), sep)
+      end block
+    end do
+    do i = 1, astro_n_sois
+      do j = 1, astro_n_luas
+        block
+          real(dp) :: sep
+          sep = acos(max(-1.0_dp, min(1.0_dp, &
+                dot_product(sol_dir_local(:, i), lua_dir_local(:, j)))))
+          sol_eclipse(i) = min(1.0_dp, sol_eclipse(i) + &
+            eclipse_disco(sep, sol_raio_ang(i), lua_raio_ang(j)))
+        end block
+      end do
+      sol_irrad(i) = sol_irrad_bruta(i) * (1.0_dp - sol_eclipse(i))
+    end do
+    astro_ativo = .true.
+    call preparar_transmitancia()
+    zenite = [0.0_dp, 1.0_dp, 0.0_dp]
+    call radiancia_ceu(zenite, sol_dir_local(:, 1), 0, &
+                       astro_semente, 0.0_dp, 32, 1, rad_zenite)
+    lum = 0.2126_dp * rad_zenite(1) + 0.7152_dp * rad_zenite(2) + &
+          0.0722_dp * rad_zenite(3)
+    astro_exposicao = exposicao_fundo(lum)
+  end subroutine definir_astronomia
+
+  ! Estado dos corpos para quem chama, vetor achatado: cabecalho
+  ! n_sois, n_luas, exposicao e rotacao, depois 12 por sol e 12
+  ! por lua, layout documentado no Rust.
+  subroutine estado_astronomia(saida, max_saida, conta)
+    integer, intent(in) :: max_saida
+    real(dp), intent(out) :: saida(max_saida)
+    integer, intent(out) :: conta
+    integer :: i, base
+    saida = 0.0_dp
+    conta = 4 + astro_n_sois * 12 + astro_n_luas * 12
+    if (.not. astro_ativo .or. max_saida < conta) then
+      conta = 0; return
+    end if
+    saida(1) = real(astro_n_sois, dp)
+    saida(2) = real(astro_n_luas, dp)
+    saida(3) = astro_exposicao
+    saida(4) = astro_rotacao
+    do i = 1, astro_n_sois
+      base = 4 + (i - 1) * 12
+      saida(base + 1:base + 3) = sol_dir_local(:, i)
+      saida(base + 4) = asin(max(-1.0_dp, min(1.0_dp, &
+                             sol_dir_local(2, i))))
+      saida(base + 5) = atan2(sol_dir_local(3, i), sol_dir_local(1, i))
+      saida(base + 6) = sol_dist_ua(i)
+      saida(base + 7) = sol_irrad(i)
+      saida(base + 8) = sol_raio_ang(i)
+      saida(base + 9:base + 11) = sol_cor(:, i)
+      saida(base + 12) = sol_eclipse(i)
+    end do
+    do i = 1, astro_n_luas
+      base = 4 + astro_n_sois * 12 + (i - 1) * 12
+      saida(base + 1:base + 3) = lua_dir_local(:, i)
+      saida(base + 4) = asin(max(-1.0_dp, min(1.0_dp, &
+                             lua_dir_local(2, i))))
+      saida(base + 5) = atan2(lua_dir_local(3, i), lua_dir_local(1, i))
+      saida(base + 6) = lua_dist_km(i)
+      saida(base + 7) = lua_raio_ang(i)
+      saida(base + 8) = lua_fase(i)
+      saida(base + 9) = astro_luas(9, i)
+      saida(base + 10) = lua_sombra(i)
+    end do
+  end subroutine estado_astronomia
+
+  subroutine cache_panorama_astros(acertos, faltas)
+    integer, intent(out) :: acertos, faltas
+    acertos = astro_pano_acertos
+    faltas = astro_pano_faltas
+  end subroutine cache_panorama_astros
+
+  ! Base galactica fixa no referencial inercial: centro e polo
+  ! declarados, ortonormalizados aqui. A orientacao e escolha de
+  ! apresentacao para a faixa cruzar o ceu dos presets.
+  subroutine base_galactica(e1, e2, e3)
+    real(dp), intent(out) :: e1(3), e2(3), e3(3)
+    e3 = [0.445_dp, 0.741_dp, -0.503_dp]
+    e3 = e3 / sqrt(dot_product(e3, e3))
+    e1 = [-0.311_dp, -0.399_dp, -0.863_dp]
+    e1 = e1 - dot_product(e1, e3) * e3
+    e1 = e1 / sqrt(dot_product(e1, e1))
+    e2 = [e3(2) * e1(3) - e3(3) * e1(2), &
+          e3(3) * e1(1) - e3(1) * e1(3), &
+          e3(1) * e1(2) - e3(2) * e1(1)]
+  end subroutine base_galactica
+
+  ! Fundo inercial numa direcao: galaxia integrada ao longo do
+  ! raio com poeira exp(-tau) modulada por ruido, mais tres
+  ! nebulosas esfericas integradas frente a tras com
+  ! L += T cor rho ds e T *= exp(-kappa rho ds). Cores da
+  ! receita: hidrogenio vermelho, oxigenio verde azulado e
+  ! reflexao azul. Observador a 8 kpc do centro, declarado.
+  subroutine fundo_inercial(d, semente, fundo)
+    real(dp), intent(in) :: d(3)
+    integer(c_int64_t), intent(in) :: semente
+    real(dp), intent(out) :: fundo(3)
+    real(dp) :: e1(3), e2(3), e3(3), dg(3), p(3), cor(3)
+    real(dp) :: s, ds, r, tau, rho, rho_poeira, bulbo
+    integer :: i, k
+    fundo = 0.0_dp
+    if (astro_ganho_galaxia > 0.0_dp) then
+      call base_galactica(e1, e2, e3)
+      dg = [dot_product(d, e1), dot_product(d, e2), dot_product(d, e3)]
+      ds = 0.6_dp; tau = 0.0_dp
+      do i = 1, 40
+        s = (real(i, dp) - 0.5_dp) * ds
+        p = [-8.0_dp, 0.0_dp, 0.0_dp] + s * dg
+        if ((p(3) > 2.2_dp .and. dg(3) > 0.0_dp) .or. &
+            (p(3) < -2.2_dp .and. dg(3) < 0.0_dp)) exit
+        r = sqrt(p(1)**2 + p(2)**2)
+        rho = galaxia_densidade(r, p(3), atan2(p(2), p(1)))
+        ! Halo difuso artistico declarado sobre a formula: sem
+        ! ele a faixa sai fina demais no panorama, medido na
+        ! amostra. A densidade da receita continua em
+        ! galaxia_densidade, validada como passada.
+        rho = rho + 0.55_dp * exp(-r / 4.5_dp) * &
+              exp(-abs(p(3)) / 1.6_dp)
+        if (rho <= 1.0e-5_dp) cycle
+        rho_poeira = exp(-r / 3.5_dp) * exp(-abs(p(3)) / 0.12_dp)
+        if (rho_poeira > 0.01_dp) then
+          tau = tau + 0.30_dp * rho_poeira * ds * (0.35_dp + &
+            0.65_dp * ruido3(p(1) * 0.9_dp, p(2) * 0.9_dp, &
+                             p(3) * 2.0_dp, semente, 71_c_int64_t))
+        end if
+        bulbo = exp(-r / 1.2_dp)
+        cor = bulbo * [1.0_dp, 0.70_dp, 0.36_dp] + &
+              (1.0_dp - bulbo) * [0.52_dp, 0.74_dp, 1.15_dp]
+        fundo = fundo + astro_ganho_galaxia * rho * exp(-tau) * &
+                cor * ds
+      end do
+    end if
+    if (astro_ganho_nebulosa > 0.0_dp) then
+      block
+        real(dp), parameter :: CENTROS(3, 3) = reshape([ &
+          -0.338_dp, -0.780_dp, -0.526_dp, &
+          0.253_dp, 0.210_dp, -0.945_dp, &
+          0.386_dp, 0.824_dp, -0.415_dp], [3, 3])
+        real(dp), parameter :: CORES(3, 3) = reshape([ &
+          1.0_dp, 0.14_dp, 0.38_dp, &
+          0.06_dp, 1.0_dp, 0.82_dp, &
+          0.28_dp, 0.46_dp, 1.0_dp], [3, 3])
+        real(dp) :: centro(3), c_pos(3), q(3), pp(3), trans, rho_n
+        real(dp) :: b, disc, t0, t1, passo, warp
+        integer :: passo_i
+        do k = 1, 3
+          centro = CENTROS(:, k)
+          centro = centro / sqrt(dot_product(centro, centro))
+          if (dot_product(d, centro) < cos(0.17_dp)) cycle
+          c_pos = 10.0_dp * centro
+          b = dot_product(c_pos, d)
+          disc = b * b - (100.0_dp - 1.82_dp)
+          if (disc <= 0.0_dp) cycle
+          t0 = b - sqrt(disc); t1 = b + sqrt(disc)
+          passo = (t1 - t0) / 24.0_dp
+          trans = 1.0_dp
+          do passo_i = 1, 24
+            p = (t0 + (real(passo_i, dp) - 0.5_dp) * passo) * d
+            q = (p - c_pos) / 1.35_dp
+            pp = q * 2.3_dp + real(k * 7, dp)
+            warp = fbm3_n(pp(1), pp(2), pp(3), semente, &
+                          73_c_int64_t + k, 4)
+            rho_n = max(0.0_dp, fbm3_n(pp(1) + warp, pp(2) + warp, &
+                        pp(3) + warp, semente, 79_c_int64_t + k, 4) &
+                        - 0.5_dp) * exp(-2.0_dp * dot_product(q, q))
+            fundo = fundo + trans * CORES(:, k) * rho_n * &
+                    (passo / 1.35_dp) * astro_ganho_nebulosa
+            trans = trans * exp(-2.2_dp * rho_n * passo / 1.35_dp)
+            if (trans < 0.01_dp) exit
+          end do
+        end do
+      end block
+    end if
+  end subroutine fundo_inercial
+
+  ! Panorama inercial do fundo em cache, chave completa de
+  ! semente, tamanho, ganhos e numero de estrelas. Rotacao,
+  ! latitude e tempo nao entram na chave: o fundo e inercial e
+  ! quem gira e a amostragem. Estrelas uniformes na esfera por
+  ! hash deterministico, magnitude e temperatura da receita com
+  ! maioria fria por T = 3000 + 27000 u^3, cor de Planck e fluxo
+  ! 10^(-0,4 m) com ganho artistico declarado.
+  subroutine preparar_panorama_astros(semente, largura_render)
+    integer(c_int64_t), intent(in) :: semente
+    integer, intent(in) :: largura_render
+    integer :: w, h, x, y, i, c, slot, despejo
+    real(dp) :: chave(4), phi, theta, d(3), fundo(3)
+    real(dp) :: u1, u2, u3, u4, m, temp_k, fluxo, cor(3), px, py
+    integer :: x0, y0
+    real(dp) :: fx, fy
+    if (.not. astro_ativo) return
+    astro_semente = semente
+    w = min(1024, max(512, largura_render))
+    h = w / 2
+    chave = [astro_ganho_estrelas, astro_ganho_galaxia, &
+             astro_ganho_nebulosa, real(astro_n_estrelas, dp)]
+    astro_pano_relogio = astro_pano_relogio + 1
+    do slot = 1, 4
+      if (allocated(astro_panos(slot)%dados) .and. &
+          astro_panos(slot)%w == w .and. &
+          astro_panos(slot)%semente == semente .and. &
+          all(astro_panos(slot)%chave == chave)) then
+        astro_pano_acertos = astro_pano_acertos + 1
+        astro_pano_atual = slot
+        astro_panos(slot)%uso = astro_pano_relogio
+        return
+      end if
+    end do
+    astro_pano_faltas = astro_pano_faltas + 1
+    despejo = 1
+    do slot = 1, 4
+      if (.not. allocated(astro_panos(slot)%dados)) then
+        despejo = slot
+        exit
+      end if
+      if (astro_panos(slot)%uso < astro_panos(despejo)%uso) &
+        despejo = slot
+    end do
+    slot = despejo
+    astro_pano_atual = slot
+    if (allocated(astro_panos(slot)%dados)) &
+      deallocate(astro_panos(slot)%dados)
+    allocate(astro_panos(slot)%dados(3, w, h))
+    astro_panos(slot)%w = w; astro_panos(slot)%h = h
+    astro_panos(slot)%semente = semente
+    astro_panos(slot)%chave = chave
+    astro_panos(slot)%uso = astro_pano_relogio
+    !$omp parallel do schedule(static) private(x, phi, theta, d, fundo)
+    do y = 1, h
+      theta = PI / 2.0_dp - PI * (real(y, dp) - 0.5_dp) / real(h, dp)
+      do x = 1, w
+        phi = ((real(x, dp) - 0.5_dp) / real(w, dp) - 0.5_dp) * &
+              2.0_dp * PI
+        d = [cos(theta) * cos(phi), sin(theta), cos(theta) * sin(phi)]
+        call fundo_inercial(d, semente, fundo)
+        astro_panos(slot)%dados(:, x, y) = real(fundo, real32)
+      end do
+    end do
+    !$omp end parallel do
+    do i = 1, astro_n_estrelas
+      u1 = hash2(int(i, c_int64_t), 1_c_int64_t, semente, 83_c_int64_t)
+      u2 = hash2(int(i, c_int64_t), 2_c_int64_t, semente, 83_c_int64_t)
+      u3 = hash2(int(i, c_int64_t), 3_c_int64_t, semente, 83_c_int64_t)
+      u4 = hash2(int(i, c_int64_t), 4_c_int64_t, semente, 83_c_int64_t)
+      d(2) = 2.0_dp * u1 - 1.0_dp
+      phi = 2.0_dp * PI * u2
+      d(1) = sqrt(max(0.0_dp, 1.0_dp - d(2)**2)) * cos(phi)
+      d(3) = sqrt(max(0.0_dp, 1.0_dp - d(2)**2)) * sin(phi)
+      m = magnitude_amostra(1.0_dp - u3)
+      temp_k = 3000.0_dp + 27000.0_dp * u4**3
+      call cor_planck(temp_k, cor)
+      ! Dessaturacao artistica declarada: cor de Planck pura em
+      ! estrela fraca vira pontilhado laranja no panorama.
+      cor = 0.78_dp * cor + 0.22_dp
+      fluxo = astro_ganho_estrelas * 0.55_dp * &
+              fluxo_magnitude(m - 1.0_dp)
+      px = (atan2(d(3), d(1)) / (2.0_dp * PI) + 0.5_dp) * &
+           real(w, dp) - 0.5_dp
+      py = acos(max(-1.0_dp, min(1.0_dp, d(2)))) / PI * &
+           real(h, dp) - 0.5_dp
+      x0 = floor(px); y0 = floor(py)
+      fx = px - real(x0, dp); fy = py - real(y0, dp)
+      do c = 1, 3
+        block
+          integer :: xx, yy, dx, dy
+          real(dp) :: peso
+          do dy = 0, 1
+            yy = min(h, max(1, y0 + dy + 1))
+            do dx = 0, 1
+              xx = modulo(x0 + dx, w) + 1
+              peso = (merge(1.0_dp - fx, fx, dx == 0)) * &
+                     (merge(1.0_dp - fy, fy, dy == 0))
+              astro_panos(slot)%dados(c, xx, yy) = &
+                astro_panos(slot)%dados(c, xx, yy) + &
+                real(fluxo * cor(c) * peso, real32)
+            end do
+          end do
+        end block
+      end do
+    end do
+  end subroutine preparar_panorama_astros
+
+  ! Radiancia dos astros numa direcao local: fundo amostrado do
+  ! panorama inercial, discos dos sois com escurecimento de
+  ! borda artistico e esferas das luas iluminadas por todos os
+  ! sois, L = albedo/pi soma E max(0, N.s), com detalhe de
+  ! superficie por fBm declarado. A lua e opaca e cobre fundo e
+  ! sol atras dela pela cobertura devolvida.
+  subroutine radiancia_astros(d, l_fundo, l_corpos, cobertura_lua)
+    real(dp), intent(in) :: d(3)
+    real(dp), intent(out) :: l_fundo(3), l_corpos(3), cobertura_lua
+    real(dp) :: d_inercial(3), px, py, fx, fy, aa
+    integer :: x0, y0, i, j, c
+    l_fundo = 0.0_dp; l_corpos = 0.0_dp; cobertura_lua = 0.0_dp
+    if (.not. astro_ativo) return
+    if (astro_pano_atual >= 1 .and. &
+        allocated(astro_panos(astro_pano_atual)%dados)) then
+      d_inercial = direcao_inercial(d, astro_lat, astro_rotacao)
+      px = (atan2(d_inercial(3), d_inercial(1)) / (2.0_dp * PI) + &
+            0.5_dp) * real(astro_panos(astro_pano_atual)%w, dp) - 0.5_dp
+      py = acos(max(-1.0_dp, min(1.0_dp, d_inercial(2)))) / PI * &
+           real(astro_panos(astro_pano_atual)%h, dp) - 0.5_dp
+      x0 = floor(px); y0 = floor(py)
+      fx = px - real(x0, dp); fy = py - real(y0, dp)
+      do c = 1, 3
+        block
+          integer :: xa, xb, ya, yb
+          xa = modulo(x0, astro_panos(astro_pano_atual)%w) + 1
+          xb = modulo(x0 + 1, astro_panos(astro_pano_atual)%w) + 1
+          ya = min(astro_panos(astro_pano_atual)%h, max(1, y0 + 1))
+          yb = min(astro_panos(astro_pano_atual)%h, max(1, y0 + 2))
+          l_fundo(c) = (1.0_dp - fx) * (1.0_dp - fy) * &
+              real(astro_panos(astro_pano_atual)%dados(c, xa, ya), dp) + &
+            fx * (1.0_dp - fy) * &
+              real(astro_panos(astro_pano_atual)%dados(c, xb, ya), dp) + &
+            (1.0_dp - fx) * fy * &
+              real(astro_panos(astro_pano_atual)%dados(c, xa, yb), dp) + &
+            fx * fy * &
+              real(astro_panos(astro_pano_atual)%dados(c, xb, yb), dp)
+        end block
+      end do
+    end if
+    aa = max(pixel_rad, 1.0e-4_dp) * 0.7_dp
+    do i = 1, astro_n_sois
+      block
+        real(dp) :: sep, raio_vis, cob, borda
+        sep = acos(max(-1.0_dp, min(1.0_dp, &
+              dot_product(d, sol_dir_local(:, i)))))
+        raio_vis = sol_raio_ang(i) * merge(1.0_dp, &
+                   astro_escala_disco_sol, astro_fisico)
+        if (sep < raio_vis + aa) then
+          cob = 1.0_dp - suavizar3(raio_vis - aa, raio_vis + aa, sep)
+          borda = 0.75_dp + 0.25_dp * sqrt(max(0.0_dp, &
+                  1.0_dp - (sep / max(raio_vis, 1.0e-9_dp))**2))
+          if (astro_fisico) then
+            l_corpos = l_corpos + cob * borda * 0.35_dp * &
+                       sol_irrad_bruta(i) * sol_cor(:, i)
+          else
+            ! Sol amarelo forte de apresentacao sobre a cor de
+            ! Planck validada, que continua no estado e na luz.
+            l_corpos = l_corpos + cob * borda * 0.50_dp * &
+              sol_irrad_bruta(i) * sol_cor(:, i) * &
+              [1.25_dp, 1.02_dp, 0.45_dp]
+          end if
+        end if
+      end block
+    end do
+    do j = 1, astro_n_luas
+      block
+        real(dp) :: sep, raio_vis, cob, dist, raio_km_vis
+        real(dp) :: centro(3), ponto(3), normal(3), t_ray, l_lua(3)
+        real(dp) :: detalhe
+        sep = acos(max(-1.0_dp, min(1.0_dp, &
+              dot_product(d, lua_dir_local(:, j)))))
+        raio_vis = lua_raio_ang(j) * merge(1.0_dp, &
+                   astro_escala_disco_lua, astro_fisico)
+        if (sep < raio_vis + aa) then
+          cob = 1.0_dp - suavizar3(raio_vis - aa, raio_vis + aa, sep)
+          dist = lua_dist_km(j)
+          raio_km_vis = sin(raio_vis) * dist
+          centro = dist * lua_dir_local(:, j)
+          t_ray = dist * cos(sep) - sqrt(max(0.0_dp, &
+                  raio_km_vis**2 - (dist * sin(sep))**2))
+          ponto = t_ray * d
+          normal = (ponto - centro) / max(raio_km_vis, 1.0e-9_dp)
+          detalhe = 0.62_dp + 0.68_dp * fbm3_n( &
+            normal(1) * 3.0_dp, normal(2) * 3.0_dp, &
+            normal(3) * 3.0_dp, astro_semente, 89_c_int64_t, 4)
+          l_lua = 0.0_dp
+          do i = 1, astro_n_sois
+            l_lua = l_lua + astro_luas(9, j) / PI * sol_irrad(i) * &
+              sol_cor(:, i) * max(0.0_dp, &
+              dot_product(normal, sol_dir_local(:, i)))
+          end do
+          l_lua = l_lua * detalhe * (1.0_dp - 0.92_dp * lua_sombra(j))
+          l_lua = l_lua + 0.030_dp * astro_luas(9, j)
+          l_corpos = (1.0_dp - cob) * l_corpos + cob * l_lua
+          cobertura_lua = max(cobertura_lua, cob)
+        end if
+      end block
+    end do
+  end subroutine radiancia_astros
+
+  ! Sois que iluminam o ceu: com astronomia definida, todos os
+  ! sois configurados com direcao, irradiancia ja descontado o
+  ! eclipse e cor de Planck. Sem astronomia, o sol unico do
+  ! pedido com E_SOL branco, o caminho de antes sem custo novo.
+  subroutine sois_efetivos(s, dirs, irrads, cores, n_sois)
+    real(dp), intent(in) :: s(3)
+    real(dp), intent(out) :: dirs(3, ASTRO_MAX_SOIS)
+    real(dp), intent(out) :: irrads(ASTRO_MAX_SOIS)
+    real(dp), intent(out) :: cores(3, ASTRO_MAX_SOIS)
+    integer, intent(out) :: n_sois
+    if (astro_ativo .and. astro_n_sois >= 1) then
+      n_sois = astro_n_sois
+      dirs = sol_dir_local
+      irrads = sol_irrad
+      cores = sol_cor
+    else
+      n_sois = 1
+      dirs = 0.0_dp; irrads = 0.0_dp; cores = 1.0_dp
+      dirs(:, 1) = s
+      irrads(1) = E_SOL
+    end if
+  end subroutine sois_efetivos
+
   ! Radiancia do ceu com nuvem do genero pedido, 0 sem nuvem, na
-  ! direcao d com sol s, vetores unitarios com y para cima.
+  ! direcao d com sol s, vetores unitarios com y para cima. Com
+  ! astronomia definida, s e o sol principal e a soma por sol da
+  ! receita entra na atmosfera e na nuvem. As transmitancias
+  ! opcionais sao a da atmosfera na direcao e a da nuvem, para a
+  ! composicao dos astros atras das duas.
   subroutine radiancia_ceu(d, s, genero, semente, tempo, passos_ceu, &
                            passos_nuvem, rad, rad_zenite_in, &
-                           pixel_x, pixel_y)
+                           pixel_x, pixel_y, trans_atm_out, &
+                           trans_nuvem_out)
     real(dp), intent(in) :: d(3), s(3), tempo
     integer, intent(in) :: genero, passos_ceu, passos_nuvem
     integer(c_int64_t), intent(in) :: semente
     real(dp), intent(out) :: rad(3)
     real(dp), intent(in), optional :: rad_zenite_in(3)
     integer, intent(in), optional :: pixel_x, pixel_y
+    real(dp), intent(out), optional :: trans_atm_out(3)
+    real(dp), intent(out), optional :: trans_nuvem_out
     real(dp) :: origem(3), b, disc, t_max, ds, t, ponto(3), h, mu
     real(dp) :: rho_r, rho_m, rho_o, tau_vista(3), trans_vista(3), trans_sol(3)
     real(dp) :: pr, pm, vis, rad_ceu(3), rad_zenite(3), zenite(3)
-    real(dp) :: azul, rad_amostra(3)
-    integer :: i, c, n_amostras, quadro
+    real(dp) :: azul, rad_amostra(3), trans_nuvem, tn_amostra
+    real(dp) :: dirs(3, ASTRO_MAX_SOIS), irrads(ASTRO_MAX_SOIS)
+    real(dp) :: cores(3, ASTRO_MAX_SOIS), mu_sol
+    integer :: i, c, n_amostras, quadro, n_sois, k
     origem = [0.0_dp, R_TERRA + OBS_ALT, 0.0_dp]
-    mu = max(-1.0_dp, min(1.0_dp, dot_product(d, s)))
-    pr = fase_rayleigh(mu); pm = fase_mie(mu, G_MIE)
+    call sois_efetivos(s, dirs, irrads, cores, n_sois)
+    mu = -1.0_dp
+    do k = 1, n_sois
+      mu = max(mu, max(-1.0_dp, min(1.0_dp, dot_product(d, dirs(:, k)))))
+    end do
     b = dot_product(origem, d)
     disc = b * b - (dot_product(origem, origem) - R_ATM * R_ATM)
     t_max = -b + sqrt(max(0.0_dp, disc))
@@ -962,23 +1777,33 @@ contains
       ponto = origem + t * d
       h = sqrt(dot_product(ponto, ponto)) - R_TERRA
       call densidades_atm(h, rho_r, rho_m, rho_o)
-      vis = sombra_terra(ponto, s)
-      if (vis > 0.0_dp) then
-        call transmitancia_lut(h, dot_product(ponto, s) / &
-                               sqrt(dot_product(ponto, ponto)), trans_sol)
-      else
-        trans_sol = 0.0_dp
-      end if
       do c = 1, 3
         trans_vista(c) = exp(-(tau_vista(c) + 0.5_dp * ds * &
           (BETA_R(c) * rho_r + BETA_M_EXT * rho_m + BETA_O(c) * rho_o)))
-        rad_ceu(c) = rad_ceu(c) + E_SOL * trans_vista(c) * trans_sol(c) * vis * &
-          (BETA_R(c) * rho_r * pr + BETA_M_ESP * rho_m * pm) * ds
         tau_vista(c) = tau_vista(c) + ds * &
           (BETA_R(c) * rho_r + BETA_M_EXT * rho_m + BETA_O(c) * rho_o)
       end do
+      ! Soma por sol da receita: direcao, cor e intensidade
+      ! E proporcional a L/r^2 de cada sol, com a sombra da
+      ! Terra e a transmitancia ate cada um.
+      do k = 1, n_sois
+        if (irrads(k) <= 0.0_dp) cycle
+        vis = sombra_terra(ponto, dirs(:, k))
+        if (vis <= 0.0_dp) cycle
+        call transmitancia_lut(h, dot_product(ponto, dirs(:, k)) / &
+                               sqrt(dot_product(ponto, ponto)), trans_sol)
+        mu_sol = max(-1.0_dp, min(1.0_dp, dot_product(d, dirs(:, k))))
+        pr = fase_rayleigh(mu_sol); pm = fase_mie(mu_sol, G_MIE)
+        do c = 1, 3
+          rad_ceu(c) = rad_ceu(c) + irrads(k) * cores(c, k) * &
+            trans_vista(c) * trans_sol(c) * vis * &
+            (BETA_R(c) * rho_r * pr + BETA_M_ESP * rho_m * pm) * ds
+        end do
+      end do
     end do
     rad = rad_ceu
+    if (present(trans_atm_out)) trans_atm_out = exp(-tau_vista)
+    if (present(trans_nuvem_out)) trans_nuvem_out = 1.0_dp
     if (genero < 1 .or. genero > N_GENEROS + 1) return
     if (present(rad_zenite_in)) then
       rad_zenite = rad_zenite_in
@@ -1002,8 +1827,10 @@ contains
     ! L = L_ant + (L_novo - L_ant)/N, teto N igual a 12.
     ! Longe do Sol N igual a 1 e o custo e o de antes.
     n_amostras = amostras_acumulacao(mu)
+    trans_nuvem = 1.0_dp
     do quadro = 0, n_amostras - 1
       rad_amostra = rad_ceu
+      tn_amostra = 1.0_dp
       if (genero == 11) then
         ! Ceu pelo tempo: candidatos de cima para baixo, cada um
         ! compondo sobre o fundo ja integrado.
@@ -1014,29 +1841,35 @@ contains
           integer, parameter :: PASSOS_TEMPO(10) = &
             [12, 16, 12, 16, 8, 8, 12, 8, 24, 24]
           integer :: gi
-          real(dp) :: fundo(3)
+          real(dp) :: fundo(3), tn_genero
           do gi = 1, 10
             if (cob_estado(ORDEM(gi)) <= 0.005_dp) cycle
             fundo = rad_amostra
             call integrar_nuvem(origem, d, s, ORDEM(gi), semente, tempo, &
                                 max(4, PASSOS_TEMPO(ORDEM(gi)) * &
                                 passos_nuvem / 16), mu, fundo, &
-                                rad_zenite, rad_amostra, azul, quadro)
+                                rad_zenite, rad_amostra, azul, quadro, &
+                                tn_genero)
+            tn_amostra = tn_amostra * tn_genero
           end do
         end block
       else
         call integrar_nuvem(origem, d, s, genero, semente, tempo, &
                             passos_nuvem, mu, rad_ceu, rad_zenite, &
-                            rad_amostra, azul, quadro)
+                            rad_amostra, azul, quadro, tn_amostra)
       end if
       if (quadro == 0) then
         rad = rad_amostra
+        trans_nuvem = tn_amostra
       else
         do c = 1, 3
           rad(c) = acumular_temporal(rad(c), rad_amostra(c), quadro + 1)
         end do
+        trans_nuvem = acumular_temporal(trans_nuvem, tn_amostra, &
+                                        quadro + 1)
       end if
     end do
+    if (present(trans_nuvem_out)) trans_nuvem_out = trans_nuvem
   end subroutine radiancia_ceu
 
   subroutine radiancia_ceu_sem_nuvem(d, s, passos_ceu, rad)
@@ -1047,26 +1880,35 @@ contains
   end subroutine radiancia_ceu_sem_nuvem
 
   subroutine integrar_nuvem(origem, d, s, genero, semente, tempo, passos, &
-                            mu, rad_ceu, rad_zenite, rad, azul, quadro)
+                            mu, rad_ceu, rad_zenite, rad, azul, quadro, &
+                            trans_nuvem_out)
     real(dp), intent(in) :: origem(3), d(3), s(3), tempo, mu, azul
     real(dp), intent(in) :: rad_ceu(3), rad_zenite(3)
     integer, intent(in) :: genero, passos, quadro
     integer(c_int64_t), intent(in) :: semente
     real(dp), intent(out) :: rad(3)
+    real(dp), intent(out), optional :: trans_nuvem_out
     real(dp) :: zb, zt, sigma, cobertura, escala(3), seg(2, 2)
     real(dp) :: ln(3), tn, t0, t1, ds, t, ponto(3), h, u, rho, sigma_ext, a
     real(dp) :: trans_sol(3), trans_vista(3), tau_obs(3), tau_ponto(3)
-    real(dp) :: luz(3), amb(3), vis, tau_s, pn_ordem(0:2)
+    real(dp) :: luz(3), amb(3), vis, tau_s
+    real(dp) :: pn_ordem(0:2, ASTRO_MAX_SOIS), mu_sol(ASTRO_MAX_SOIS)
+    real(dp) :: dirs(3, ASTRO_MAX_SOIS), irrads(ASTRO_MAX_SOIS)
+    real(dp) :: cores(3, ASTRO_MAX_SOIS)
     real(dp) :: e_tau, e_tau_meio, fator_luz, raio_ponto
-    integer :: ruido, perfil, nseg, k, i, ordem, passos_eff
+    integer :: ruido, perfil, nseg, k, i, ordem, passos_eff, n_sois, ks
     real(dp) :: jitter, amplitude
     call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
     call segmentos_camada(origem, d, zb, zt, seg, nseg)
     ln = 0.0_dp; tn = 1.0_dp
-    ! Fase por ordem e tau do observador sao constantes do
-    ! raio: fora do laco de passos, desempenho preservado.
-    do ordem = 0, 2
-      pn_ordem(ordem) = fase_nuvem_ordem(mu, ordem)
+    call sois_efetivos(s, dirs, irrads, cores, n_sois)
+    ! Fase por ordem e por sol e tau do observador sao constantes
+    ! do raio: fora do laco de passos, desempenho preservado.
+    do ks = 1, n_sois
+      mu_sol(ks) = max(-1.0_dp, min(1.0_dp, dot_product(d, dirs(:, ks))))
+      do ordem = 0, 2
+        pn_ordem(ordem, ks) = fase_nuvem_ordem(mu_sol(ks), ordem)
+      end do
     end do
     call tau_lut(OBS_ALT, d(2), tau_obs)
     ! Jitter azul dos especialistas no lugar do rand por
@@ -1107,22 +1949,26 @@ contains
                              tempo, rho, sigma_ext)
         if (sigma_ext <= 0.0_dp) cycle
         u = (h - zb) / (zt - zb)
-        vis = sombra_terra(ponto, s)
-        if (vis > 0.0_dp) then
-          call transmitancia_lut(h, dot_product(ponto, s) / &
+        ! Luz da nuvem somada por sol, cada um com sombra da
+        ! Terra, transmitancia e tau ate ele. Um sol so e o
+        ! caminho de antes.
+        luz = 0.0_dp
+        do ks = 1, n_sois
+          if (irrads(ks) <= 0.0_dp) cycle
+          vis = sombra_terra(ponto, dirs(:, ks))
+          if (vis <= 0.0_dp) cycle
+          call transmitancia_lut(h, dot_product(ponto, dirs(:, ks)) / &
                                  raio_ponto, trans_sol)
-          tau_s = tau_nuvem_sol(ponto, s, genero, semente, tempo, &
-                                sigma_ext, mu)
+          tau_s = tau_nuvem_sol(ponto, dirs(:, ks), genero, semente, &
+                                tempo, sigma_ext, mu_sol(ks))
           ! exp(-tau/2) e exp(-tau/4) por raiz do exp(-tau).
           e_tau = exp(-tau_s)
           e_tau_meio = sqrt(e_tau)
-          fator_luz = E_SOL * vis * (pn_ordem(0) * e_tau + &
-            0.5_dp * pn_ordem(1) * e_tau_meio + &
-            0.25_dp * pn_ordem(2) * sqrt(e_tau_meio))
-          luz = trans_sol * fator_luz
-        else
-          luz = 0.0_dp
-        end if
+          fator_luz = irrads(ks) * vis * (pn_ordem(0, ks) * e_tau + &
+            0.5_dp * pn_ordem(1, ks) * e_tau_meio + &
+            0.25_dp * pn_ordem(2, ks) * sqrt(e_tau_meio))
+          luz = luz + trans_sol * cores(:, ks) * fator_luz
+        end do
         amb = rad_zenite * (0.5_dp + 0.5_dp * u)
         ! Tatm(O,P): profundidade optica do observador ate o topo na
         ! direcao da vista menos a do ponto ate o topo na mesma
@@ -1136,6 +1982,7 @@ contains
     end do
     rad = ln + tn * rad_ceu
     if (any(rad /= rad)) rad = rad_ceu
+    if (present(trans_nuvem_out)) trans_nuvem_out = tn
   end subroutine integrar_nuvem
 
   ! Integral de sigma_ext do ponto ate sair da camada na direcao do
@@ -1379,8 +2226,24 @@ contains
     lz = sin(elev_s)
     pixel_rad = 2.0_dp * PI / real(max(1, largura), dp)
     tempo_render = (genero == int(N_GENEROS + 1, c_int))
+    block
+      character(8) :: fisico
+      integer :: tam
+      call get_environment_variable("ISHTAR_CEU_FISICO", fisico, tam)
+      astro_fisico = (tam == 1 .and. fisico(1:1) == "1")
+    end block
     call preparar_transmitancia()
     sol = [lx, lz, ly]
+    if (astro_ativo .and. tipo == TIPO_CEU) then
+      ! Com astronomia, a efemeride manda: o sol principal vem
+      ! dela e elevacao e azimute do pedido nao posicionam mais
+      ! o ceu. O panorama do fundo prepara uma vez, em cache,
+      ! antes do laco paralelo de pixels.
+      sol = sol_dir_local(:, 1)
+      elev_s = asin(max(-1.0_dp, min(1.0_dp, sol(2))))
+      azim_s = atan2(sol(3), sol(1))
+      call preparar_panorama_astros(semente, int(largura))
+    end if
     zenite = [0.0_dp, 1.0_dp, 0.0_dp]
     call radiancia_ceu(zenite, sol, 0, semente, t_s, 32, 1, rad_zenite)
     ceu_ref = [tom(rad_zenite(1)), tom(rad_zenite(2)), tom(rad_zenite(3))]
@@ -1423,27 +2286,31 @@ contains
   ! odeia a vida real, exagerar nas cores da aceite mais rapido,
   ! ceu colorido estilo No Game No Life. Saturacao, contraste,
   ! azul mais vivo e sol amarelo e vermelho exagerados no nascer
-  ! e por. Nao contamina numero validado: radiancia fisica entra,
-  ! cor de apresentacao sai. Desligavel com ISHTAR_CEU_FISICO=1.
+  ! e por. Reforco de Mateus em 2026-12-29, rindo: cores fortes,
+  ! claras e chamativas para a Haruna ficar feliz, no ceu todo e
+  ! na astronomia. Nao contamina numero validado: radiancia
+  ! fisica entra, cor de apresentacao sai. Desligavel com
+  ! ISHTAR_CEU_FISICO=1, que tambem desliga o exagero dos astros.
   pure subroutine apresentacao_ceu(r, g, b, elev_sol)
     real(dp), intent(inout) :: r, g, b
     real(dp), intent(in) :: elev_sol
     real(dp) :: luma, quente, frio
     luma = 0.2126_dp * r + 0.7152_dp * g + 0.0722_dp * b
-    ! Saturacao exagerada em torno da luminancia.
-    r = luma + (r - luma) * 1.55_dp
-    g = luma + (g - luma) * 1.55_dp
-    b = luma + (b - luma) * 1.55_dp
-    ! Azul vivo onde o ceu ja e azul, amarelo e vermelho onde o
-    ! sol baixo ja esquenta a cor.
+    ! Saturacao forte em torno da luminancia, cores claras e
+    ! chamativas a pedido de Mateus para a Haruna.
+    r = luma + (r - luma) * 1.85_dp
+    g = luma + (g - luma) * 1.85_dp
+    b = luma + (b - luma) * 1.85_dp
+    ! Azul vivo onde o ceu ja e azul, amarelo e vermelho fortes
+    ! onde o sol baixo ja esquenta a cor.
     frio = max(0.0_dp, b - r)
-    b = b + frio * 0.55_dp
-    g = g + frio * 0.18_dp
+    b = b + frio * 0.80_dp
+    g = g + frio * 0.28_dp
     quente = max(0.0_dp, r - b) * &
              max(0.0_dp, 1.0_dp - max(0.0_dp, elev_sol) / 0.45_dp)
-    r = r + quente * 0.85_dp
-    g = g + quente * 0.28_dp
-    b = b - quente * 0.35_dp
+    r = r + quente * 1.15_dp
+    g = g + quente * 0.38_dp
+    b = b - quente * 0.50_dp
     ! Contraste em S suave, sem estourar o branco da nuvem.
     r = contraste_s(r); g = contraste_s(g); b = contraste_s(b)
     r = limitar(r); g = limitar(g); b = limitar(b)
@@ -1454,7 +2321,7 @@ contains
     real(dp) :: r, x
     x = max(0.0_dp, min(1.0_dp, v))
     r = x * x * (3.0_dp - 2.0_dp * x)
-    r = 0.35_dp * x + 0.65_dp * r
+    r = 0.25_dp * x + 0.75_dp * r
   end function contraste_s
 
   subroutine pixel_ceu(x, y, largura, altura_px, tempo, elev_s, azim_s, &
@@ -1484,21 +2351,29 @@ contains
       integer, parameter :: PASSOS_GENERO(10) = &
         [16, 32, 16, 32, 24, 16, 32, 16, 32, 32]
       integer :: passos_nuvem
+      real(dp) :: trans_atm(3), trans_nuvem
+      real(dp) :: l_fundo(3), l_corpos(3), cobertura_lua, rad_total(3)
       passos_nuvem = 1
       if (genero >= 1 .and. genero <= N_GENEROS) &
         passos_nuvem = PASSOS_GENERO(genero)
       if (genero == N_GENEROS + 1) passos_nuvem = 16
       call radiancia_ceu(d, sol, genero, semente, tempo, 32, &
-                         passos_nuvem, rad, rad_zenite, x, y)
+                         passos_nuvem, rad, rad_zenite, x, y, &
+                         trans_atm, trans_nuvem)
+      if (astro_ativo) then
+        ! Astros atras da atmosfera e da nuvem, composicao da
+        ! receita, antes do mapeamento de tom e da apresentacao
+        ! artistica do ceu colorido existente.
+        call radiancia_astros(d, l_fundo, l_corpos, cobertura_lua)
+        if (astro_fisico) l_fundo = l_fundo * 0.35_dp
+        call compor_astros(rad, trans_atm, trans_nuvem, l_fundo, &
+                           l_corpos, cobertura_lua, astro_exposicao, &
+                           rad_total)
+        rad = rad_total
+      end if
     end block
     r = tom(rad(1)); g = tom(rad(2)); b = tom(rad(3))
-    block
-      character(8) :: fisico
-      integer :: tam
-      call get_environment_variable("ISHTAR_CEU_FISICO", fisico, tam)
-      if (.not. (tam == 1 .and. fisico(1:1) == "1")) &
-        call apresentacao_ceu(r, g, b, elev_s)
-    end block
+    if (.not. astro_fisico) call apresentacao_ceu(r, g, b, elev_s)
   end subroutine pixel_ceu
 
   pure function smoothstep_dp(a, b, x) result(s)
@@ -2995,3 +3870,67 @@ function ishtar_tempo_atm(t_c, ur_b, ur_m, ur_a, gama_b, gama_m, &
   end do
   status = 0_c_int
 end function ishtar_tempo_atm
+
+! Astronomia: vetor f64 achatado layout versao 1, documentado no
+! Rust em Astronomia. Retorna 0 em sucesso, 1 vetor curto e 2
+! parametro fora da faixa.
+function ishtar_astronomia_definir(params, n_params) &
+    bind(C, name="ishtar_astronomia_definir") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, c_f_pointer
+  use ishtar_nucleo, only: definir_astronomia, dp
+  type(c_ptr), value :: params
+  integer(c_int), value :: n_params
+  integer(c_int) :: status
+  real(c_double), pointer :: fp(:)
+  integer :: st
+  call c_f_pointer(params, fp, [int(n_params)])
+  call definir_astronomia(real(fp, dp), int(n_params), st)
+  status = int(st, c_int)
+end function ishtar_astronomia_definir
+
+function ishtar_astronomia_limpar() &
+    bind(C, name="ishtar_astronomia_limpar") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int
+  use ishtar_nucleo, only: limpar_astronomia
+  integer(c_int) :: status
+  call limpar_astronomia()
+  status = 0_c_int
+end function ishtar_astronomia_limpar
+
+! Estado dos corpos em f64 achatado, layout documentado no Rust.
+! Devolve quantos valores escreveu, 0 sem astronomia definida.
+function ishtar_astronomia_estado(saida, max_saida) &
+    bind(C, name="ishtar_astronomia_estado") result(conta)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, c_f_pointer
+  use ishtar_nucleo, only: estado_astronomia, dp
+  type(c_ptr), value :: saida
+  integer(c_int), value :: max_saida
+  integer(c_int) :: conta
+  real(c_double), pointer :: fs(:)
+  real(dp), allocatable :: bruto(:)
+  integer :: n
+  allocate(bruto(max(1, int(max_saida))))
+  call estado_astronomia(bruto, int(max_saida), n)
+  if (n > 0) then
+    call c_f_pointer(saida, fs, [n])
+    fs = real(bruto(1:n), c_double)
+  end if
+  deallocate(bruto)
+  conta = int(n, c_int)
+end function ishtar_astronomia_estado
+
+! Acertos e faltas do cache do panorama inercial do fundo.
+function ishtar_astronomia_cache(acertos, faltas) &
+    bind(C, name="ishtar_astronomia_cache") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_ptr, c_f_pointer
+  use ishtar_nucleo, only: cache_panorama_astros
+  type(c_ptr), value :: acertos, faltas
+  integer(c_int) :: status
+  integer(c_int), pointer :: fa, ff
+  integer :: a, f
+  call cache_panorama_astros(a, f)
+  call c_f_pointer(acertos, fa)
+  call c_f_pointer(faltas, ff)
+  fa = int(a, c_int); ff = int(f, c_int)
+  status = 0_c_int
+end function ishtar_astronomia_cache

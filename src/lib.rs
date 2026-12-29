@@ -225,6 +225,380 @@ pub fn definir_tempo_atm(tempo: &TempoAtmosferico, elev_sol: f64) -> [f64; 10] {
     coberturas
 }
 
+extern "C" {
+    fn ishtar_astronomia_definir(params: *const f64, n_params: c_int) -> c_int;
+    fn ishtar_astronomia_limpar() -> c_int;
+    fn ishtar_astronomia_estado(saida: *mut f64, max_saida: c_int) -> c_int;
+    fn ishtar_astronomia_cache(acertos: *mut c_int, faltas: *mut c_int) -> c_int;
+}
+
+/// Orbita de Kepler configuravel, equacoes da receita dos amigos
+/// de Mateus, credito generico: M = 2 pi (t - t0)/P,
+/// E - e sen E = M por Newton, r = a (1 - e cos E). `a` em UA
+/// para planeta e sois e em km para luas, periodo e t0 em dias,
+/// angulos em radianos ao plano equatorial do planeta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Orbita {
+    pub a: f64,
+    pub e: f64,
+    pub periodo_dias: f64,
+    pub t0_dias: f64,
+    pub inclinacao_rad: f64,
+    pub nodo_rad: f64,
+    pub arg_peri_rad: f64,
+}
+
+impl Orbita {
+    pub const fn parada() -> Orbita {
+        Orbita { a: 0.0, e: 0.0, periodo_dias: 365.25, t0_dias: 0.0,
+                 inclinacao_rad: 0.0, nodo_rad: 0.0, arg_peri_rad: 0.0 }
+    }
+    fn vetor(&self, out: &mut Vec<f64>) {
+        out.extend([self.a, self.e, self.periodo_dias, self.t0_dias,
+                    self.inclinacao_rad, self.nodo_rad, self.arg_peri_rad]);
+    }
+}
+
+/// Um sol do sistema: orbita em torno do baricentro, luminosidade
+/// relativa ao sol de referencia, temperatura para a cor de
+/// Planck em 610, 550 e 465 nm e raio para o disco e o eclipse.
+/// Par apertado e segundo sol distante sao so parametros: dois
+/// sois com a pequeno e fases opostas, ou um segundo com a
+/// grande e luminosidade propria.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolAstro {
+    pub orbita: Orbita,
+    pub luminosidade: f64,
+    pub temp_k: f64,
+    pub raio_km: f64,
+}
+
+impl SolAstro {
+    pub const fn vazio() -> SolAstro {
+        SolAstro { orbita: Orbita::parada(), luminosidade: 0.0,
+                   temp_k: 5778.0, raio_km: 696_000.0 }
+    }
+}
+
+/// Uma lua em orbita do planeta: esfera iluminada por todos os
+/// sois, L = albedo/pi soma E max(0, N.s), raio angular
+/// asin(R/distancia) e eclipse quando os discos se cobrem.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LuaAstro {
+    pub orbita: Orbita,
+    pub raio_km: f64,
+    pub albedo: f64,
+}
+
+impl LuaAstro {
+    pub const fn vazia() -> LuaAstro {
+        LuaAstro { orbita: Orbita::parada(), raio_km: 1737.0, albedo: 0.28 }
+    }
+}
+
+/// Astronomia do ceu, receita dos amigos de Mateus com credito
+/// generico. Com astronomia no pedido, a efemeride de Kepler
+/// manda no ceu: posicao dos sois e das luas, rotacao do planeta
+/// 2 pi t/Tdia com inclinacao de eixo e latitude, soma por sol
+/// na atmosfera e na nuvem, estrelas de magnitude e cor de
+/// Planck, galaxia e nebulosa integradas em panorama inercial
+/// em cache e composicao L = Lceu + Tatm Tnuvem Lastros atras
+/// da atmosfera e da nuvem. De dia o fundo some por exposicao.
+/// Exagero artistico declarado: escala dos discos, fluxo das
+/// estrelas e ganhos de galaxia e nebulosa. Sem astronomia, o
+/// ceu e o de antes, um sol pela elevacao e azimute do pedido.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Astronomia {
+    /// Tempo em dias desde a epoca das orbitas.
+    pub t_dias: f64,
+    pub latitude_rad: f64,
+    /// Inclinacao do eixo, entra na inclinacao da orbita do
+    /// planeta ao plano equatorial dos presets.
+    pub inclinacao_eixo_rad: f64,
+    pub dia_horas: f64,
+    pub fase_rotacao_rad: f64,
+    pub orbita_planeta: Orbita,
+    pub sois: [SolAstro; 4],
+    pub n_sois: usize,
+    pub luas: [LuaAstro; 4],
+    pub n_luas: usize,
+    /// Estrelas uniformes na esfera, receita com 9000.
+    pub n_estrelas: u32,
+    pub ganho_estrelas: f64,
+    pub ganho_galaxia: f64,
+    pub ganho_nebulosa: f64,
+    /// Ampliacao artistica declarada dos discos no panorama.
+    pub escala_disco_sol: f64,
+    pub escala_disco_lua: f64,
+}
+
+impl Astronomia {
+    fn base() -> Astronomia {
+        let incl = 0.409;
+        Astronomia {
+            t_dias: 80.0,
+            latitude_rad: -0.349,
+            inclinacao_eixo_rad: incl,
+            dia_horas: 24.0,
+            fase_rotacao_rad: 0.0,
+            orbita_planeta: Orbita {
+                a: 1.0, e: 0.0167, periodo_dias: 365.25, t0_dias: 3.0,
+                inclinacao_rad: incl, nodo_rad: 0.0, arg_peri_rad: 0.0,
+            },
+            sois: [
+                SolAstro { orbita: Orbita::parada(), luminosidade: 1.0,
+                           temp_k: 5778.0, raio_km: 696_000.0 },
+                SolAstro::vazio(), SolAstro::vazio(), SolAstro::vazio(),
+            ],
+            n_sois: 1,
+            luas: [
+                LuaAstro {
+                    orbita: Orbita {
+                        a: 384_400.0, e: 0.055, periodo_dias: 27.32,
+                        t0_dias: 0.0, inclinacao_rad: 0.089,
+                        nodo_rad: 0.5, arg_peri_rad: 0.0,
+                    },
+                    raio_km: 1737.0, albedo: 0.20,
+                },
+                LuaAstro::vazia(), LuaAstro::vazia(), LuaAstro::vazia(),
+            ],
+            n_luas: 1,
+            n_estrelas: 9000,
+            ganho_estrelas: 1.0,
+            ganho_galaxia: 0.075,
+            ganho_nebulosa: 0.55,
+            escala_disco_sol: 4.0,
+            escala_disco_lua: 6.0,
+        }
+    }
+
+    pub fn preset(nome: &str) -> Option<Astronomia> {
+        let base = Astronomia::base();
+        match nome {
+            "noite-limpa" => Some(Astronomia {
+                t_dias: 94.0, fase_rotacao_rad: 2.4,
+                ganho_estrelas: 0.85, ..base }),
+            "dois-sois" => {
+                let incl = base.inclinacao_eixo_rad;
+                let par = |t0: f64| Orbita {
+                    a: 0.18, e: 0.1, periodo_dias: 56.0, t0_dias: t0,
+                    inclinacao_rad: incl, nodo_rad: 0.0, arg_peri_rad: 0.0,
+                };
+                Some(Astronomia {
+                    t_dias: 74.0, fase_rotacao_rad: 3.0,
+                    orbita_planeta: Orbita {
+                        a: 1.35, e: 0.02, periodo_dias: 405.0,
+                        t0_dias: 3.0, inclinacao_rad: incl,
+                        nodo_rad: 0.0, arg_peri_rad: 0.0,
+                    },
+                    sois: [
+                        SolAstro { orbita: par(0.0), luminosidade: 1.0,
+                                   temp_k: 5778.0, raio_km: 696_000.0 },
+                        SolAstro { orbita: par(28.0), luminosidade: 0.55,
+                                   temp_k: 4800.0, raio_km: 500_000.0 },
+                        SolAstro::vazio(), SolAstro::vazio(),
+                    ],
+                    n_sois: 2,
+                    ganho_galaxia: 0.04,
+                    ganho_nebulosa: 0.35,
+                    ..base
+                })
+            }
+            "lua-cheia" => {
+                let mut a = Astronomia { t_dias: 85.0,
+                    fase_rotacao_rad: 0.4,
+                    ganho_galaxia: 0.09, ganho_nebulosa: 0.75, ..base };
+                a.luas[0].albedo = 0.30;
+                Some(a)
+            }
+            "galaxia" => Some(Astronomia {
+                fase_rotacao_rad: 0.7, n_luas: 0,
+                ganho_estrelas: 1.05, ganho_galaxia: 0.18,
+                ganho_nebulosa: 1.6, ..base }),
+            "por-do-sol-lua" => Some(Astronomia {
+                t_dias: 88.0, fase_rotacao_rad: 2.93,
+                ganho_galaxia: 0.05, ..base }),
+            _ => None,
+        }
+    }
+
+    pub fn presets() -> [&'static str; 5] {
+        ["noite-limpa", "dois-sois", "lua-cheia", "galaxia",
+         "por-do-sol-lua"]
+    }
+
+    /// Vetor achatado da ABI, layout versao 1: t, latitude,
+    /// inclinacao, dia, fase, orbita do planeta em 7, n_sois,
+    /// n_luas, n_estrelas, ganhos de estrelas, galaxia e
+    /// nebulosa, escalas de disco de sol e lua, depois 10 por
+    /// sol (orbita em 7, luminosidade, temperatura, raio) e 9
+    /// por lua (orbita em 7, raio, albedo).
+    fn vetor_abi(&self) -> Vec<f64> {
+        let mut v = vec![
+            self.t_dias, self.latitude_rad, self.inclinacao_eixo_rad,
+            self.dia_horas, self.fase_rotacao_rad,
+        ];
+        self.orbita_planeta.vetor(&mut v);
+        v.extend([
+            self.n_sois as f64, self.n_luas as f64,
+            self.n_estrelas as f64, self.ganho_estrelas,
+            self.ganho_galaxia, self.ganho_nebulosa,
+            self.escala_disco_sol, self.escala_disco_lua,
+        ]);
+        for sol in &self.sois[..self.n_sois.min(4)] {
+            sol.orbita.vetor(&mut v);
+            v.extend([sol.luminosidade, sol.temp_k, sol.raio_km]);
+        }
+        for lua in &self.luas[..self.n_luas.min(4)] {
+            lua.orbita.vetor(&mut v);
+            v.extend([lua.raio_km, lua.albedo]);
+        }
+        v
+    }
+
+    fn chave_bits(&self) -> [u64; 96] {
+        let mut bits = [0u64; 96];
+        let mut valores = vec![
+            self.t_dias, self.latitude_rad, self.inclinacao_eixo_rad,
+            self.dia_horas, self.fase_rotacao_rad,
+        ];
+        self.orbita_planeta.vetor(&mut valores);
+        valores.extend([
+            self.n_sois as f64, self.n_luas as f64,
+            self.n_estrelas as f64, self.ganho_estrelas,
+            self.ganho_galaxia, self.ganho_nebulosa,
+            self.escala_disco_sol, self.escala_disco_lua,
+        ]);
+        for sol in &self.sois {
+            sol.orbita.vetor(&mut valores);
+            valores.extend([sol.luminosidade, sol.temp_k, sol.raio_km]);
+        }
+        for lua in &self.luas {
+            lua.orbita.vetor(&mut valores);
+            valores.extend([lua.raio_km, lua.albedo]);
+        }
+        for (i, valor) in valores.iter().enumerate() {
+            bits[i] = valor.to_bits();
+        }
+        bits
+    }
+}
+
+/// Estado de um sol no ceu local, para o EET iluminar e sombrear
+/// com a mesma efemeride que desenha o panorama. Direcao no
+/// panorama: x leste, y cima, z sul. Intensidade ja desconta o
+/// eclipse, na escala E_SOL da atmosfera com L igual a 1 a 1 UA.
+#[derive(Clone, Copy, Debug)]
+pub struct SolEstado {
+    pub direcao: [f64; 3],
+    pub elevacao_rad: f64,
+    pub azimute_rad: f64,
+    pub distancia_ua: f64,
+    pub intensidade: f64,
+    pub raio_angular_rad: f64,
+    pub cor: [f64; 3],
+    /// Fracao do disco coberta por luas, 0 a 1.
+    pub eclipse: f64,
+}
+
+/// Estado de uma lua no ceu local.
+#[derive(Clone, Copy, Debug)]
+pub struct LuaEstado {
+    pub direcao: [f64; 3],
+    pub elevacao_rad: f64,
+    pub azimute_rad: f64,
+    pub distancia_km: f64,
+    pub raio_angular_rad: f64,
+    /// Fracao iluminada vista do planeta, 0 nova e 1 cheia.
+    pub fase: f64,
+    pub albedo: f64,
+    /// Sombra do planeta na lua, 0 fora e 1 na umbra.
+    pub sombra_planeta: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct EstadoAstronomia {
+    pub sois: Vec<SolEstado>,
+    pub luas: Vec<LuaEstado>,
+    /// Exposicao do fundo de estrelas, galaxia e nebulosa: perto
+    /// de 0 de dia e 1 a noite.
+    pub exposicao_fundo: f64,
+    pub rotacao_rad: f64,
+}
+
+/// Aplica a astronomia no nucleo Fortran e devolve o estado dos
+/// corpos. O estado fica no nucleo para o proximo gerar de ceu,
+/// como o tempo atmosferico: quem gera sem astronomia limpa.
+pub fn definir_astronomia(astro: &Astronomia) -> Result<EstadoAstronomia, String> {
+    if astro.n_sois == 0 || astro.n_sois > 4 || astro.n_luas > 4 {
+        return Err("astronomia precisa de 1 a 4 sois e 0 a 4 luas".to_string());
+    }
+    let vetor = astro.vetor_abi();
+    let status = unsafe {
+        ishtar_astronomia_definir(vetor.as_ptr(), vetor.len() as c_int)
+    };
+    if status != 0 {
+        return Err(format!(
+            "nucleo Fortran recusou a astronomia, status {status}"));
+    }
+    let mut bruto = vec![0.0f64; 4 + 4 * 12 + 4 * 12];
+    let conta = unsafe {
+        ishtar_astronomia_estado(bruto.as_mut_ptr(), bruto.len() as c_int)
+    };
+    if conta < 4 {
+        return Err("nucleo Fortran nao devolveu o estado da astronomia".to_string());
+    }
+    let n_sois = bruto[0] as usize;
+    let n_luas = bruto[1] as usize;
+    let mut sois = Vec::new();
+    for i in 0..n_sois {
+        let b = &bruto[4 + i * 12..4 + i * 12 + 12];
+        sois.push(SolEstado {
+            direcao: [b[0], b[1], b[2]],
+            elevacao_rad: b[3],
+            azimute_rad: b[4],
+            distancia_ua: b[5],
+            intensidade: b[6],
+            raio_angular_rad: b[7],
+            cor: [b[8], b[9], b[10]],
+            eclipse: b[11],
+        });
+    }
+    let mut luas = Vec::new();
+    for i in 0..n_luas {
+        let base = 4 + n_sois * 12 + i * 12;
+        let b = &bruto[base..base + 12];
+        luas.push(LuaEstado {
+            direcao: [b[0], b[1], b[2]],
+            elevacao_rad: b[3],
+            azimute_rad: b[4],
+            distancia_km: b[5],
+            raio_angular_rad: b[6],
+            fase: b[7],
+            albedo: b[8],
+            sombra_planeta: b[9],
+        });
+    }
+    Ok(EstadoAstronomia {
+        sois,
+        luas,
+        exposicao_fundo: bruto[2],
+        rotacao_rad: bruto[3],
+    })
+}
+
+pub fn limpar_astronomia() {
+    unsafe { ishtar_astronomia_limpar() };
+}
+
+/// Acertos e faltas do cache do panorama inercial do fundo de
+/// estrelas, galaxia e nebulosa no nucleo.
+pub fn cache_panorama_astros() -> (u64, u64) {
+    let (mut acertos, mut faltas) = (0 as c_int, 0 as c_int);
+    unsafe { ishtar_astronomia_cache(&mut acertos, &mut faltas) };
+    (acertos.max(0) as u64, faltas.max(0) as u64)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Pedido {
     pub tipo: Tipo,
@@ -237,6 +611,9 @@ pub struct Pedido {
     pub genero_nuvem: GeneroNuvem,
     /// Tempo atmosferico, so usado com genero Tempo.
     pub tempo_atm: Option<TempoAtmosferico>,
+    /// Astronomia do ceu: com ela, a efemeride posiciona sois e
+    /// luas e sol_elev e sol_azim nao mandam mais no ceu.
+    pub astronomia: Option<Astronomia>,
 }
 
 impl Pedido {
@@ -251,6 +628,7 @@ impl Pedido {
             sol_azim: 0.7,
             genero_nuvem: GeneroNuvem::Cumulus,
             tempo_atm: None,
+            astronomia: None,
         }
     }
     fn chave(&self) -> Chave {
@@ -264,6 +642,7 @@ impl Pedido {
             sol_azim: self.sol_azim.to_bits(),
             genero_nuvem: self.genero_nuvem,
             tempo_atm: self.tempo_atm.map(|t| t.chave_bits()),
+            astronomia: self.astronomia.map(|a| a.chave_bits()),
         }
     }
 }
@@ -279,6 +658,7 @@ struct Chave {
     sol_azim: u32,
     genero_nuvem: GeneroNuvem,
     tempo_atm: Option<[u64; 20]>,
+    astronomia: Option<[u64; 96]>,
 }
 
 #[derive(Clone, Debug)]
@@ -333,9 +713,18 @@ pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
     if pedido.largura == 0 || pedido.altura == 0 {
         return Err("dimensao zero".to_string());
     }
+    let elev_tempo = match &pedido.astronomia {
+        Some(astro) => definir_astronomia(astro)?
+            .sois.first().map(|s| s.elevacao_rad)
+            .unwrap_or(pedido.sol_elev as f64),
+        None => {
+            limpar_astronomia();
+            pedido.sol_elev as f64
+        }
+    };
     if pedido.genero_nuvem == GeneroNuvem::Tempo {
         if let Some(tempo) = &pedido.tempo_atm {
-            definir_tempo_atm(tempo, pedido.sol_elev as f64);
+            definir_tempo_atm(tempo, elev_tempo);
         }
     }
     let inicio = Instant::now();
@@ -1107,6 +1496,7 @@ fn gerar_campos_modo(
             sol_azim,
             genero_nuvem: GeneroNuvem::SemNuvem,
             tempo_atm: None,
+            astronomia: None,
         },
         rgba,
         tempo_geracao: inicio.elapsed(),

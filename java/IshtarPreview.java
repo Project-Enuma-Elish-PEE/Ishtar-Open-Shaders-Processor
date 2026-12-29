@@ -57,6 +57,9 @@ public final class IshtarPreview extends JFrame {
         "stratus", "cumulus", "cumulonimbus", "tempo"};
     private static final String[] PRESETS_TEMPO = {"manual", "convectivo",
         "tempestade", "frente", "cirrus", "limpo"};
+    private static final String[] PRESETS_ASTRONOMIA = {"nenhuma",
+        "noite-limpa", "dois-sois", "lua-cheia", "galaxia",
+        "por-do-sol-lua"};
     private static final Path CONFIG = Path.of("ishtar.properties");
 
     private final Properties cfg = new Properties();
@@ -88,6 +91,13 @@ public final class IshtarPreview extends JFrame {
     private final JSpinner urAlta = spin(0.75, 0.0, 1.0, 0.01, "0.00");
     private final JSpinner cape = spin(600.0, 0.0, 5000.0, 50.0, "0");
     private final JSpinner dtSim = spin(0.0, 0.0, 86400.0, 60.0, "0");
+    private final JComboBox<String> presetAstronomia =
+        new JComboBox<>(PRESETS_ASTRONOMIA);
+    private final JLabel astronomiaDesc = new JLabel(" ");
+    private final JCheckBox astroSobrescrever =
+        new JCheckBox("Sobrescrever tempo e fase do preset", false);
+    private final JSpinner astroT = spin(80.0, -10000.0, 10000.0, 1.0, "0.0");
+    private final JSpinner astroFase = spin(0.0, -6.283, 6.283, 0.1, "0.00");
 
     // ---- ações e saída ----
     private final JButton gerar = new JButton("Gerar");
@@ -159,6 +169,11 @@ public final class IshtarPreview extends JFrame {
         urAlta.setValue(doubleCfg("urAlta", 0.75));
         cape.setValue(doubleCfg("cape", 600.0));
         dtSim.setValue(doubleCfg("dtSim", 0.0));
+        presetAstronomia.setSelectedItem(cfg.getProperty("presetAstronomia", "nenhuma"));
+        astroSobrescrever.setSelected(
+            Boolean.parseBoolean(cfg.getProperty("astroSobrescrever", "false")));
+        astroT.setValue(doubleCfg("astroT", 80.0));
+        astroFase.setValue(doubleCfg("astroFase", 0.0));
         logFont = (int) longCfg("logFont", 12);
 
         setDefaultCloseOperation(EXIT_ON_CLOSE);
@@ -258,6 +273,12 @@ public final class IshtarPreview extends JFrame {
         cfg.setProperty("urAlta", String.valueOf(num(urAlta).doubleValue()));
         cfg.setProperty("cape", String.valueOf(num(cape).doubleValue()));
         cfg.setProperty("dtSim", String.valueOf(num(dtSim).doubleValue()));
+        cfg.setProperty("presetAstronomia",
+            String.valueOf(presetAstronomia.getSelectedItem()));
+        cfg.setProperty("astroSobrescrever",
+            String.valueOf(astroSobrescrever.isSelected()));
+        cfg.setProperty("astroT", String.valueOf(num(astroT).doubleValue()));
+        cfg.setProperty("astroFase", String.valueOf(num(astroFase).doubleValue()));
         cfg.setProperty("logFont", String.valueOf(logFont));
     }
 
@@ -382,6 +403,12 @@ public final class IshtarPreview extends JFrame {
         y = row(p, "", urAlta, y);
         y = row(p, "CAPE (J/kg)", cape, y);
         y = row(p, "Avançar tempo simulado (s)", dtSim, y);
+        y = section(p, "Astronomia (efeméride de Kepler)", y);
+        y = row(p, "Preset de astronomia", presetAstronomia, y);
+        y = row(p, "", astronomiaDesc, y);
+        y = row(p, "", astroSobrescrever, y);
+        y = row(p, "Tempo (dias)", astroT, y);
+        y = row(p, "Fase de rotação (rad)", astroFase, y);
         y = section(p, "Preview", y);
         y = row(p, "", aoVivo, y);
         y = section(p, "Saída", y);
@@ -739,8 +766,25 @@ public final class IshtarPreview extends JFrame {
         animar.setEnabled(agua || ceu);
         genero.setEnabled(ceu);
         generoDesc.setEnabled(ceu);
-        solElev.setEnabled(sol);
-        solAzim.setEnabled(sol);
+        boolean astro = ceu
+            && !"nenhuma".equals(String.valueOf(presetAstronomia.getSelectedItem()));
+        presetAstronomia.setEnabled(ceu);
+        astronomiaDesc.setEnabled(ceu);
+        astroSobrescrever.setEnabled(astro);
+        astroT.setEnabled(astro && astroSobrescrever.isSelected());
+        astroFase.setEnabled(astro && astroSobrescrever.isSelected());
+        solElev.setEnabled(sol && !astro);
+        solAzim.setEnabled(sol && !astro);
+        astronomiaDesc.setText(switch (
+                String.valueOf(presetAstronomia.getSelectedItem())) {
+            case "noite-limpa" -> "estrelas, galáxia fraca e lua";
+            case "dois-sois" -> "par apertado em órbita de Kepler";
+            case "lua-cheia" -> "esfera iluminada oposta ao sol";
+            case "galaxia" -> "faixa, nebulosas e estrelas fortes";
+            case "por-do-sol-lua" -> "sol no horizonte e lua subindo";
+            default -> "um sol pela elevação e azimute";
+        });
+        astronomiaDesc.setForeground(Color.GRAY);
         tipoDesc.setText(switch (t) {
             case "ceu" -> "atmosfera esférica, ozônio, nuvem volumétrica";
             case "agua" -> "ondas com dispersão, Fresnel, especular GGX";
@@ -845,8 +889,11 @@ public final class IshtarPreview extends JFrame {
         if (!validateBinary()) return;
         String t = String.valueOf(tipo.getSelectedItem());
         String g = String.valueOf(genero.getSelectedItem());
+        String astro = String.valueOf(presetAstronomia.getSelectedItem());
+        boolean comAstro = "ceu".equals(t) && !"nenhuma".equals(astro);
         Path saida = outPath().resolve("ceu".equals(t)
-            ? t + "-" + g + "-s" + num(seed).longValue() + ".png"
+            ? t + "-" + g + (comAstro ? "-" + astro : "")
+                + "-s" + num(seed).longValue() + ".png"
             : t + "-s" + num(seed).longValue() + ".png");
         ultimaGerada = saida;
         List<String> comando = new ArrayList<>(List.of(
@@ -860,6 +907,16 @@ public final class IshtarPreview extends JFrame {
             "--sol-azim", String.format(Locale.ROOT, "%.2f", solAzim.getValue() / 100.0),
             "--genero", g,
             "--out", saida.toString()));
+        if (comAstro) {
+            comando.addAll(List.of("--astronomia", astro));
+            if (astroSobrescrever.isSelected()) {
+                comando.addAll(List.of(
+                    "--astro-t",
+                    String.format(Locale.ROOT, "%.2f", num(astroT).doubleValue()),
+                    "--astro-fase",
+                    String.format(Locale.ROOT, "%.3f", num(astroFase).doubleValue())));
+            }
+        }
         if (!"manual".equals(String.valueOf(presetTempo.getSelectedItem()))) {
             comando.addAll(List.of("--tempo-atm",
                 String.valueOf(presetTempo.getSelectedItem()),
@@ -1082,6 +1139,16 @@ public final class IshtarPreview extends JFrame {
             syncSliderLabels();
             if (!solAzim.getValueIsAdjusting()) liveTimer.restart();
         });
+        presetAstronomia.addActionListener(e -> {
+            syncTipoMode();
+            liveTimer.restart();
+        });
+        astroSobrescrever.addActionListener(e -> {
+            syncTipoMode();
+            liveTimer.restart();
+        });
+        astroT.addChangeListener(e -> liveTimer.restart());
+        astroFase.addChangeListener(e -> liveTimer.restart());
         animar.addActionListener(e -> {
             if (animar.isSelected()) animTimer.start();
             else animTimer.stop();

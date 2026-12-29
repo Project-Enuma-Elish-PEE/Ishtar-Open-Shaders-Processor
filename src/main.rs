@@ -1,6 +1,7 @@
 use ishtar::{
-    comprimir, cor_copa, descomprimir, desenhar_arvores, escrever_png, fnv1a64, gerar,
-    gerar_campos, mapa_normal_agua, superficie_agua, versao_nucleo, CamposEnki, GeneroNuvem,
+    cache_panorama_astros, comprimir, cor_copa, descomprimir, desenhar_arvores,
+    definir_astronomia, escrever_png, fnv1a64, gerar, gerar_campos, mapa_normal_agua,
+    superficie_agua, versao_nucleo, Astronomia, CamposEnki, GeneroNuvem,
     definir_tempo_atm, MarcaArvore, Mecanismo, Pedido, TempoAtmosferico, Tipo,
 };
 use std::path::PathBuf;
@@ -84,6 +85,141 @@ fn comando_amostras(dir: &str) -> i32 {
         mecanismo.faltas
     );
     0
+}
+
+/// Amostras de astronomia em 1024x512: noite limpa, por do sol
+/// com lua em cirrus, dois sois em cirrus e galaxia. Imprime
+/// tempo de cada uma, o cache do mecanismo numa repeticao e o
+/// cache do panorama inercial girando a fase de rotacao, que nao
+/// refaz a integracao do fundo.
+fn comando_amostras_astronomia(dir: &str) -> i32 {
+    let dir = PathBuf::from(dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("nao consegui criar {}: {e}", dir.display());
+        return 1;
+    }
+    let cenarios: [(&str, &str, GeneroNuvem); 4] = [
+        ("noite-limpa", "noite-limpa.png", GeneroNuvem::SemNuvem),
+        ("por-do-sol-lua", "por-do-sol-lua.png", GeneroNuvem::Cirrus),
+        ("dois-sois", "dois-sois.png", GeneroNuvem::Cirrus),
+        ("galaxia", "galaxia.png", GeneroNuvem::SemNuvem),
+    ];
+    let mut mecanismo = Mecanismo::novo();
+    let mut pedido_galaxia = None;
+    for (preset, arquivo, genero) in cenarios {
+        let mut pedido = Pedido::novo(Tipo::Ceu, 7, 1024, 512);
+        pedido.genero_nuvem = genero;
+        pedido.astronomia = Astronomia::preset(preset);
+        if preset == "galaxia" {
+            pedido_galaxia = Some(pedido);
+        }
+        let inicio = Instant::now();
+        match mecanismo.atender(pedido) {
+            Ok((textura, do_cache)) => {
+                let caminho = dir.join(arquivo);
+                if let Err(e) = escrever_png(&textura, &caminho) {
+                    eprintln!("falha escrevendo {}: {e}", caminho.display());
+                    return 1;
+                }
+                let (acertos, faltas) = cache_panorama_astros();
+                println!(
+                    "{} preset {} genero {} geracao {:.2} ms parede {:.2} ms hash {:016x} cache {} panorama acertos {} faltas {}",
+                    caminho.display(), preset, genero.nome(),
+                    textura.tempo_geracao.as_secs_f64() * 1000.0,
+                    inicio.elapsed().as_secs_f64() * 1000.0,
+                    fnv1a64(&textura.rgba),
+                    if do_cache { "hit" } else { "miss" },
+                    acertos, faltas,
+                );
+            }
+            Err(e) => {
+                eprintln!("falha gerando {preset}: {e}");
+                return 1;
+            }
+        }
+    }
+    if let Some(pedido) = pedido_galaxia {
+        let inicio = Instant::now();
+        let (_, do_cache) = mecanismo.atender(pedido).unwrap();
+        println!(
+            "repeticao galaxia cache {} em {:.3} ms, mecanismo {} acertos {} faltas",
+            if do_cache { "hit" } else { "miss" },
+            inicio.elapsed().as_secs_f64() * 1000.0,
+            mecanismo.acertos, mecanismo.faltas,
+        );
+        let mut girado = pedido;
+        if let Some(astro) = &mut girado.astronomia {
+            astro.fase_rotacao_rad += 0.3;
+        }
+        let inicio = Instant::now();
+        let (textura, _) = mecanismo.atender(girado).unwrap();
+        let (acertos, faltas) = cache_panorama_astros();
+        println!(
+            "galaxia fase girada geracao {:.2} ms parede {:.2} ms hash {:016x} panorama acertos {} faltas {}",
+            textura.tempo_geracao.as_secs_f64() * 1000.0,
+            inicio.elapsed().as_secs_f64() * 1000.0,
+            fnv1a64(&textura.rgba), acertos, faltas,
+        );
+    }
+    0
+}
+
+/// Estado da efemeride de um preset, para conferir posicao,
+/// intensidade, fase e eclipse sem renderizar.
+fn comando_astronomia(args: &[String]) -> i32 {
+    let mut astro = match Astronomia::preset("noite-limpa") {
+        Some(a) => a,
+        None => return 1,
+    };
+    let mut nome = "noite-limpa".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "--preset" => match Astronomia::preset(&v) {
+                Some(a) => { astro = a; nome = v.clone(); }
+                None => {
+                    eprintln!("preset de astronomia desconhecido {v} ({})",
+                              Astronomia::presets().join("|"));
+                    return 2;
+                }
+            },
+            "--t" => astro.t_dias = v.parse().unwrap_or(f64::NAN),
+            "--fase" => astro.fase_rotacao_rad = v.parse().unwrap_or(f64::NAN),
+            "--lat" => astro.latitude_rad = v.parse().unwrap_or(f64::NAN),
+            outro => {
+                eprintln!("opcao desconhecida {outro}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    match definir_astronomia(&astro) {
+        Ok(estado) => {
+            println!("preset {} t {:.3} dias fase {:.3} lat {:.3} rotacao {:.3} exposicao_fundo {:.4}",
+                     nome, astro.t_dias, astro.fase_rotacao_rad,
+                     astro.latitude_rad, estado.rotacao_rad,
+                     estado.exposicao_fundo);
+            for (i, sol) in estado.sois.iter().enumerate() {
+                println!("sol {} elev {:.4} azim {:.4} dist {:.4} UA intensidade {:.3} raio_ang {:.5} cor {:.3} {:.3} {:.3} eclipse {:.4}",
+                         i, sol.elevacao_rad, sol.azimute_rad,
+                         sol.distancia_ua, sol.intensidade,
+                         sol.raio_angular_rad, sol.cor[0], sol.cor[1],
+                         sol.cor[2], sol.eclipse);
+            }
+            for (i, lua) in estado.luas.iter().enumerate() {
+                println!("lua {} elev {:.4} azim {:.4} dist {:.0} km raio_ang {:.5} fase {:.4} albedo {:.2} sombra_planeta {:.4}",
+                         i, lua.elevacao_rad, lua.azimute_rad,
+                         lua.distancia_km, lua.raio_angular_rad,
+                         lua.fase, lua.albedo, lua.sombra_planeta);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 fn comando_smoke() -> i32 {
@@ -391,6 +527,87 @@ fn comando_smoke() -> i32 {
         );
     }
 
+    // Astronomia: presets com efemeride conhecida, render
+    // distinto por preset, cache do panorama e nuvem opaca
+    // escondendo os astros atras dela.
+    {
+        let noite = definir_astronomia(&Astronomia::preset("noite-limpa").unwrap()).unwrap();
+        checar(
+            &format!("astronomia noite sol abaixo {:.3} lua acima {:.3} exposicao {:.3}",
+                     noite.sois[0].elevacao_rad, noite.luas[0].elevacao_rad,
+                     noite.exposicao_fundo),
+            noite.sois[0].elevacao_rad < -0.3
+                && noite.luas[0].elevacao_rad > 0.3
+                && noite.exposicao_fundo > 0.9,
+        );
+        let dois = definir_astronomia(&Astronomia::preset("dois-sois").unwrap()).unwrap();
+        let separacao = (dois.sois[0].direcao.iter()
+            .zip(dois.sois[1].direcao.iter())
+            .map(|(a, b)| a * b).sum::<f64>()).acos();
+        checar(
+            &format!("astronomia dois sois separacao {:.3} rad intensidades {:.2} e {:.2}",
+                     separacao, dois.sois[0].intensidade,
+                     dois.sois[1].intensidade),
+            dois.sois.len() == 2 && separacao > 0.1
+                && dois.sois.iter().all(|s| s.elevacao_rad > 0.2)
+                && dois.exposicao_fundo < 0.1,
+        );
+        let cheia = definir_astronomia(&Astronomia::preset("lua-cheia").unwrap()).unwrap();
+        checar(
+            &format!("astronomia lua cheia fase {:.3} elev {:.3}",
+                     cheia.luas[0].fase, cheia.luas[0].elevacao_rad),
+            cheia.luas[0].fase > 0.93 && cheia.luas[0].elevacao_rad > 0.3,
+        );
+        let mut hashes = std::collections::HashSet::new();
+        for preset in Astronomia::presets() {
+            let mut pedido = Pedido::novo(Tipo::Ceu, 7, 256, 128);
+            pedido.genero_nuvem = GeneroNuvem::SemNuvem;
+            pedido.astronomia = Astronomia::preset(preset);
+            let t = gerar(pedido).unwrap();
+            hashes.insert(fnv1a64(&t.rgba));
+        }
+        checar("cinco presets de astronomia, cinco ceus distintos",
+               hashes.len() == 5);
+        // Cache do panorama: mesma chave gira a fase sem refazer
+        // o fundo inercial.
+        let (acertos_antes, faltas_antes) = cache_panorama_astros();
+        let mut pedido = Pedido::novo(Tipo::Ceu, 7, 256, 128);
+        pedido.genero_nuvem = GeneroNuvem::SemNuvem;
+        pedido.astronomia = Astronomia::preset("galaxia");
+        if let Some(astro) = &mut pedido.astronomia {
+            astro.fase_rotacao_rad += 0.4;
+        }
+        let _ = gerar(pedido).unwrap();
+        let (acertos, faltas) = cache_panorama_astros();
+        checar(
+            &format!("cache panorama astros acertos {acertos_antes} para {acertos} faltas {faltas}"),
+            acertos > acertos_antes && faltas == faltas_antes,
+        );
+        // Nuvem opaca a noite: com e sem astronomia o pixel fica
+        // o mesmo, os astros estao atras da nuvem.
+        let mut com = Pedido::novo(Tipo::Ceu, 7, 128, 64);
+        com.genero_nuvem = GeneroNuvem::Nimbostratus;
+        com.astronomia = Astronomia::preset("galaxia");
+        let mut sem = com;
+        sem.astronomia = None;
+        sem.sol_elev = -0.6;
+        sem.sol_azim = 2.3;
+        let (a, b) = (gerar(com).unwrap(), gerar(sem).unwrap());
+        let diferenca = a.rgba.iter().zip(b.rgba.iter())
+            .map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap_or(0);
+        checar(
+            &format!("nuvem opaca esconde astros, diferenca maxima {diferenca}"),
+            diferenca <= 4,
+        );
+        // Dois sois iluminando cumulus difere de um sol so.
+        let mut dois_nuvem = Pedido::novo(Tipo::Ceu, 7, 128, 64);
+        dois_nuvem.genero_nuvem = GeneroNuvem::Cumulus;
+        dois_nuvem.astronomia = Astronomia::preset("dois-sois");
+        let t = gerar(dois_nuvem).unwrap();
+        checar("dois sois com cumulus gera ceu nao chapado",
+               t.rgba.chunks_exact(4).collect::<std::collections::HashSet<_>>().len() > 50);
+    }
+
     // Erros limpos.
     checar(
         "dimensao zero e erro, nao crash",
@@ -458,6 +675,27 @@ fn comando_bench() -> i32 {
             tempos[2]
         );
     }
+    // Astronomia: primeira geracao paga o panorama inercial do
+    // fundo, as seguintes da mesma chave vem do cache dele.
+    for preset in Astronomia::presets() {
+        let mut tempos = Vec::new();
+        for repeticao in 0..3 {
+            let mut pedido = Pedido::novo(Tipo::Ceu, 7, 512, 256);
+            pedido.genero_nuvem = GeneroNuvem::SemNuvem;
+            pedido.astronomia = Astronomia::preset(preset);
+            if let Some(astro) = &mut pedido.astronomia {
+                astro.fase_rotacao_rad += repeticao as f64 * 0.1;
+            }
+            let inicio = Instant::now();
+            let _ = gerar(pedido).unwrap();
+            tempos.push(inicio.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (acertos, faltas) = cache_panorama_astros();
+        println!(
+            "astronomia {} 512x256 primeira {:.2} ms cache panorama {:.2} e {:.2} ms acertos {} faltas {}",
+            preset, tempos[0], tempos[1], tempos[2], acertos, faltas
+        );
+    }
     0
 }
 
@@ -470,6 +708,12 @@ fn comando_gerar(args: &[String]) -> i32 {
     let mut tipo = Tipo::Agua;
     let mut pedido = Pedido::novo(tipo, 7, 512, 512);
     let mut out = PathBuf::from("saida.png");
+    let mut astro_t: Option<f64> = None;
+    let mut astro_fase: Option<f64> = None;
+    let mut astro_lat: Option<f64> = None;
+    let mut astro_ganho_galaxia: Option<f64> = None;
+    let mut astro_ganho_nebulosa: Option<f64> = None;
+    let mut astro_ganho_estrelas: Option<f64> = None;
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -512,6 +756,20 @@ fn comando_gerar(args: &[String]) -> i32 {
             "--cape" => if let Some(t) = &mut pedido.tempo_atm { t.cape = num(&v) as f64; },
             "--subida" => if let Some(t) = &mut pedido.tempo_atm { t.subida = num(&v) as f64; },
             "--dt-sim" => if let Some(t) = &mut pedido.tempo_atm { t.dt_sim = num(&v) as f64; t.reiniciar = false; },
+            "--astronomia" => match Astronomia::preset(&v) {
+                Some(a) => pedido.astronomia = Some(a),
+                None => {
+                    eprintln!("preset de astronomia desconhecido {v} ({})",
+                              Astronomia::presets().join("|"));
+                    return 2;
+                }
+            },
+            "--astro-t" => astro_t = v.parse().ok(),
+            "--astro-fase" => astro_fase = v.parse().ok(),
+            "--astro-lat" => astro_lat = v.parse().ok(),
+            "--astro-ganho-galaxia" => astro_ganho_galaxia = v.parse().ok(),
+            "--astro-ganho-nebulosa" => astro_ganho_nebulosa = v.parse().ok(),
+            "--astro-ganho-estrelas" => astro_ganho_estrelas = v.parse().ok(),
             "--out" => out = PathBuf::from(&v),
             outro => {
                 eprintln!("opcao desconhecida {outro}");
@@ -521,6 +779,14 @@ fn comando_gerar(args: &[String]) -> i32 {
         i += 2;
     }
     pedido.tipo = tipo;
+    if let Some(astro) = &mut pedido.astronomia {
+        if let Some(v) = astro_t { astro.t_dias = v; }
+        if let Some(v) = astro_fase { astro.fase_rotacao_rad = v; }
+        if let Some(v) = astro_lat { astro.latitude_rad = v; }
+        if let Some(v) = astro_ganho_galaxia { astro.ganho_galaxia = v; }
+        if let Some(v) = astro_ganho_nebulosa { astro.ganho_nebulosa = v; }
+        if let Some(v) = astro_ganho_estrelas { astro.ganho_estrelas = v; }
+    }
     // as mesmas faixas que a interface impoe nos spinners, conferidas
     // aqui tambem: interface nao e fronteira de confianca
     let faixa = |nome: &str, x: f32, min: f32, max: f32| -> Result<(), String> {
@@ -631,6 +897,10 @@ fn comando_params() -> i32 {
         "sol|sol_azim|decimal|0.7",
         "nuvem|genero|texto|cumulus",
         "tempo|preset|texto|convectivo",
+        "astronomia|preset|texto|noite-limpa",
+        "astronomia|t_dias|decimal|80.0",
+        "astronomia|fase_rotacao|decimal|0.0",
+        "astronomia|ganho_galaxia|decimal|0.035",
         "tempo|temp_c|decimal|30.0",
         "tempo|ur_baixa|decimal|0.65",
         "tempo|cape|decimal|600.0",
@@ -640,10 +910,29 @@ fn comando_params() -> i32 {
     0
 }
 
+/// Lista os presets de astronomia para a interface montar o
+/// combo: nome|descricao.
+fn comando_astronomia_presets() -> i32 {
+    for (nome, desc) in [
+        ("nenhuma", "Sem astronomia: um sol pela elevacao e azimute"),
+        ("noite-limpa", "Noite limpa: estrelas, galaxia fraca e lua"),
+        ("dois-sois", "Dois sois: par apertado em orbita de Kepler"),
+        ("lua-cheia", "Lua cheia: esfera iluminada oposta ao sol"),
+        ("galaxia", "Galaxia: faixa, nebulosas e estrelas fortes"),
+        ("por-do-sol-lua", "Por do sol com lua subindo no outro lado"),
+    ] {
+        println!("{nome}|{desc}");
+    }
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let codigo = match args.get(1).map(|s| s.as_str()) {
         Some("amostras") => comando_amostras(args.get(2).map(|s| s.as_str()).unwrap_or("amostras")),
+        Some("amostras-astronomia") => comando_amostras_astronomia(args.get(2).map(|s| s.as_str()).unwrap_or("amostras/astronomia")),
+        Some("astronomia") => comando_astronomia(&args[2..]),
+        Some("astronomia-presets") => comando_astronomia_presets(),
         Some("gerar") => comando_gerar(&args[2..]),
         Some("tipos") => comando_tipos(),
         Some("generos") => comando_generos(),
@@ -651,8 +940,8 @@ fn main() {
         Some("smoke") => comando_smoke(),
         Some("bench") => comando_bench(),
         _ => {
-            eprintln!("uso: ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R] [--sol-azim R] [--genero nome] [--tempo-atm preset] [--temp C] [--ur-baixa F] [--ur-media F] [--ur-alta F] [--cape J] [--subida M] [--dt-sim S] [--out saida.png]");
-            eprintln!("     ishtar amostras [dir] | tipos | generos | params | smoke | bench");
+            eprintln!("uso: ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R] [--sol-azim R] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-t DIAS] [--astro-fase R] [--astro-lat R] [--out saida.png]");
+            eprintln!("     ishtar amostras [dir] | amostras-astronomia [dir] | astronomia [--preset nome] [--t DIAS] [--fase R] [--lat R] | astronomia-presets | tipos | generos | params | smoke | bench");
             2
         }
     };
