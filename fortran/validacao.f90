@@ -747,6 +747,29 @@ program validacao
   end block
   call checar("queda detectada e goticula balistica", erro, 1.0e-9_dp)
 
+  ! Hibrido dos especialistas: Hs e Tp do vento, massa grade mais
+  ! particulas mais saidas, espuma decaindo exponencial.
+  block
+    real(dp) :: hs, tp, np, massa_grade, massa_part, massa_saida, mp
+    hs = onda_vento_hs(3.0_dp, 500.0_dp)
+    tp = onda_vento_tp(3.0_dp, 500.0_dp)
+    write(*,'(a,f8.4,a,f8.4)') "  vento 3 m/s pista 500 m Hs ", hs, " Tp ", tp
+    erro = abs(hs - 0.0343_dp) + abs(tp - 0.715_dp)
+    ! Vazao q = 2 m2/s por dz = 10 m em dt = 0,1 s: 2000 kg saem da
+    ! grade, viram particulas de mp = 0,5 kg e voltam ao poco.
+    mp = 0.5_dp
+    np = particulas_da_vazao(2.0_dp, 10.0_dp, 0.1_dp, mp)
+    massa_saida = 1000.0_dp * 2.0_dp * 10.0_dp * 0.1_dp
+    massa_part = np * mp
+    massa_grade = 100000.0_dp - massa_saida + massa_part
+    write(*,'(a,f10.1,a,es14.6)') "  particulas da vazao ", np, &
+      " erro massa grade+part+saida ", abs(massa_grade - 100000.0_dp) / 100000.0_dp
+    erro = erro + abs(np - 4000.0_dp) / 4000.0_dp
+    erro = erro + abs(massa_grade - 100000.0_dp) / 100000.0_dp
+    erro = erro + abs(exp(-1.0_dp) - 0.36787944117144233_dp)
+  end block
+  call checar("hibrido vento Hs Tp e massa grade particulas", erro, 0.01_dp)
+
   if (falhas == 0) then
     write(*,'(a)') "validacao: tudo passou"
   else

@@ -47,6 +47,7 @@ module ishtar_nucleo
   public :: fase_rayleigh, fase_mie, massa_de_ar, dispersao_omega
   public :: fresnel_schlick, f0_agua, ruido_grad, fbm_grad, altura_grad
   public :: agua_campo, ceu_radiancia, brdf_lambert
+  public :: onda_vento_hs, onda_vento_tp, particulas_da_vazao
   public :: densidades_atm, fase_hg, fase_nuvem, sombra_terra
   public :: profundidade_optica, transmitancia_lut, preparar_transmitancia
   public :: perfil_nuvem, densidade_nuvem, genero_info, radiancia_ceu
@@ -803,6 +804,33 @@ contains
     real(dp) :: omega
     omega = sqrt(GRAVIDADE * k * tanh(k * profundidade))
   end function dispersao_omega
+
+  ! Hibrido dos especialistas anonimos: lago com Gerstner dimensionado
+  ! pelo vento U e pela pista F, rio na grade de aguas rasas, queda
+  ! em particulas trocando massa com a grade. Gerstner e normais sao
+  ! so desenho e nao empurram a agua: simplificacao declarada, onda
+  ! interagindo com margem ou objeto pediria modelo dispersivo tipo
+  ! Boussinesq.
+  pure function onda_vento_hs(vento, pista) result(hs)
+    real(dp), intent(in) :: vento, pista
+    real(dp) :: hs
+    hs = 0.0016_dp * max(vento, 0.0_dp) * sqrt(max(pista, 0.0_dp) / GRAVIDADE)
+  end function onda_vento_hs
+
+  pure function onda_vento_tp(vento, pista) result(tp)
+    real(dp), intent(in) :: vento, pista
+    real(dp) :: tp, u
+    u = max(vento, 1.0e-6_dp)
+    tp = 0.286_dp * (u / GRAVIDADE) * (GRAVIDADE * max(pista, 0.0_dp) / (u * u))**(1.0_dp / 3.0_dp)
+  end function onda_vento_tp
+
+  ! Particulas que a vazao q = h u na borda gera num passo, massa
+  ! mp cada: Np = rho q dz dt / mp, fracao acumulada por quem chama.
+  pure function particulas_da_vazao(q, dz, dt, mp) result(np)
+    real(dp), intent(in) :: q, dz, dt, mp
+    real(dp) :: np
+    np = 1000.0_dp * q * dz * dt / max(mp, 1.0e-12_dp)
+  end function particulas_da_vazao
 
   pure function f0_agua() result(f0)
     real(dp) :: f0

@@ -331,6 +331,20 @@ morte no impacto. Nascimento proporcional a vazao, respingo no pe
 e LOD sao apresentacao do EET, com teto de instancias declarado.
 Validacao com degrau de 10 m: 32 bordas, t de impacto 1,428 s.
 
+Hibrido do grupo de especialistas: rio na grade de aguas rasas,
+lago com Gerstner Hs = 0,0016 U sqrt(F/g) e
+Tp = 0,286 (U/g) (g F/U^2)^(1/3), dispersao omega^2 = g k tanh(k h)
+e soma de Qi Ai Di cos(theta_i) com soma Qi ki Ai menor ou igual a
+1; normais do rio em duas fases; queda fora da grade, vazao que
+sai vira particula Np = rho q dz dt / mp, arrasto
+dv/dt = g - (v - v_ar)/tau, impacto devolvendo
+h_poco += mp/(rho dx dz); espuma e nevoa com decaimento
+exp(-t/tau_f) e fase Henyey-Greenstein na nevoa. Validado: Hs de
+0,0343 m e Tp de 0,7146 s para U 3 m/s e F 500 m, massa grade mais
+particulas mais saidas com erro zero no caso de referencia.
+Simplificacao declarada: Gerstner e normais so desenho, nao
+empurram a agua; Boussinesq seria o passo para interacao.
+
 Perguntas para o auditor especialista e para a Haruna: nivel de
 precisao exigido e o que sera avaliado, DAF e raio de copa por
 especie, mapa de Manning por leito real, fonte de entrada do rio

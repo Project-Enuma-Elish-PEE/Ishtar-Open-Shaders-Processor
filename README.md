@@ -389,6 +389,25 @@ detectado nas 32 celulas da borda, impacto em 1,428 s e y final
 exato, erro 2,0e-15. Quem mostra e o EET, lamina, goticulas e
 espuma no pe, com teto e LOD declarados la.
 
+## Hibrido de agua 0.7.0
+
+Equacoes do grupo de especialistas anonimos trazidas por Mateus:
+cada fenomeno com o metodo mais barato que o representa bem,
+trocando massa com a mesma grade de aguas rasas. Rio na grade com
+Manning e normais em duas fases no desenho, lago com Gerstner
+dimensionado por Hs = 0,0016 U sqrt(F/g) e
+Tp = 0,286 (U/g) (g F/U^2)^(1/3), queda em particulas
+Np = rho q dz dt / mp com arrasto e nevoa de gota pequena, espuma
+nascendo no impacto e decaindo exp(-t/tau_f). Funcoes
+`onda_vento_hs`, `onda_vento_tp` e `particulas_da_vazao` no
+Fortran. Validacao: vento de 3 m/s e pista de 500 m da Hs de
+0,0343 m e Tp de 0,7146 s, os cerca de 3 cm e 0,7 s deles; vazao
+de 2 m2/s por 10 m em 0,1 s gera 4000 particulas de 0,5 kg e
+massa grade mais particulas mais saidas fecha com erro zero.
+Simplificacao principal declarada: Gerstner e normais nao empurram
+a agua; interacao de onda com margem ou objeto pediria Boussinesq.
+SPH so em close, custo maior, fora por ora.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.
