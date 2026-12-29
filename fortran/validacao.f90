@@ -1316,30 +1316,38 @@ program validacao
   ! em faixa, cor em faixa e limite de nucleos aplicado.
   block
     real(dp) :: r1, g1, b1, a1, gx1, gy1, r2, g2, b2, a2, gx2, gy2
+    real(dp) :: alfa1, alfa2, alfa_min, alfa_max
     real(dp) :: erro_tile, erro_faixa, t
     integer :: mat, ii, aplicado
     erro_tile = 0.0_dp; erro_faixa = 0.0_dp
+    alfa_min = 1.0_dp; alfa_max = 0.0_dp
     do mat = 1, 9
       do ii = 0, 32
         t = real(ii, dp) / 32.0_dp
         call material_campo(mat, 0.0_dp, t, 7_c_int64_t, 1.0_dp, &
-                            r1, g1, b1, a1, gx1, gy1)
+                            r1, g1, b1, a1, gx1, gy1, alfa1)
         call material_campo(mat, 1.0_dp, t, 7_c_int64_t, 1.0_dp, &
-                            r2, g2, b2, a2, gx2, gy2)
+                            r2, g2, b2, a2, gx2, gy2, alfa2)
         erro_tile = max(erro_tile, abs(r1 - r2), abs(g1 - g2), &
                         abs(b1 - b2), abs(a1 - a2))
         call material_campo(mat, t, 0.0_dp, 7_c_int64_t, 1.0_dp, &
-                            r1, g1, b1, a1, gx1, gy1)
+                            r1, g1, b1, a1, gx1, gy1, alfa1)
         call material_campo(mat, t, 1.0_dp, 7_c_int64_t, 1.0_dp, &
-                            r2, g2, b2, a2, gx2, gy2)
+                            r2, g2, b2, a2, gx2, gy2, alfa2)
         erro_tile = max(erro_tile, abs(r1 - r2), abs(g1 - g2), &
                         abs(b1 - b2), abs(a1 - a2))
         erro_faixa = max(erro_faixa, -min(r1, g1, b1, a1), &
                          max(r1, g1, b1, a1) - 1.0_dp)
+        if (mat == 9) then
+          alfa_min = min(alfa_min, alfa1)
+          alfa_max = max(alfa_max, alfa1)
+        end if
       end do
     end do
     call checar("material tile periodico fecha", erro_tile, 1.0e-9_dp)
     call checar("material cor e altura em faixa", erro_faixa, 0.0_dp)
+    call checar("alfa da folha recorta e fecha", &
+                max(alfa_min, 1.0_dp - alfa_max), 0.35_dp)
     call definir_nucleos(1, aplicado)
     call checar("definir nucleos 1", real(abs(aplicado - 1), dp), 0.0_dp)
     call definir_nucleos(2, aplicado)

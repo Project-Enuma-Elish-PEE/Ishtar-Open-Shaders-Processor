@@ -390,11 +390,11 @@ contains
   ! estrutura media e grao fino, mais o padrao proprio de cada
   ! material. Tudo periodico em u e v, o tile fecha nas bordas.
   pure subroutine material_campo(material, u, v, semente, fino, &
-                                 r, g, b, altura, dhdu, dhdv)
+                                 r, g, b, altura, dhdu, dhdv, alfa)
     integer, intent(in) :: material
     real(dp), intent(in) :: u, v, fino
     integer(c_int64_t), intent(in) :: semente
-    real(dp), intent(out) :: r, g, b, altura, dhdu, dhdv
+    real(dp), intent(out) :: r, g, b, altura, dhdu, dhdv, alfa
     real(dp) :: macro, meso, micro, lixo1, lixo2
     real(dp) :: dmacro_u, dmacro_v, dmeso_u, dmeso_v
     real(dp) :: uu, vv, deform, padrao, rachadura, d1, d2, id
@@ -413,6 +413,7 @@ contains
     micro = 0.5_dp + (micro - 0.5_dp) * limitar(fino)
     padrao = meso
     rachadura = 0.0_dp
+    alfa = 1.0_dp
     altura = 0.55_dp * meso + 0.45_dp * micro
     select case (material)
     case (MAT_GRAMA)
@@ -501,6 +502,9 @@ contains
       call misturar(r, g, b, 0.82_dp, 0.96_dp, 0.42_dp, (1.0_dp - t) * 0.55_dp)
       call misturar(r, g, b, 0.07_dp, 0.34_dp, 0.14_dp, rachadura * 0.7_dp)
       altura = 0.30_dp + 0.45_dp * (1.0_dp - t) + 0.25_dp * micro
+      ! Alfa da folha: zero no vao entre celulas, um dentro da
+      ! folha. Recorte no 3D sem apagar a folha geometrica dela.
+      alfa = faixa(d2 - d1, 0.0015_dp, 0.009_dp)
     end select
     brilho = 0.82_dp + 0.36_dp * micro
     r = limitar(r * brilho); g = limitar(g * brilho); b = limitar(b * brilho)
@@ -530,7 +534,7 @@ contains
     integer(c_int), intent(out) :: status
     integer(1), pointer :: pc(:), pn(:)
     integer :: x, y, idx
-    real(dp) :: u, v, r, g, b, alt, dhdu, dhdv, nx, ny, nz, inv, forca
+    real(dp) :: u, v, r, g, b, alt, dhdu, dhdv, alfa, nx, ny, nz, inv, forca
     status = 0_c_int
     if (material < 1_c_int .or. material > 9_c_int .or. &
         largura <= 0_c_int .or. altura_px <= 0_c_int .or. &
@@ -543,19 +547,19 @@ contains
       [int(largura, c_int64_t) * int(altura_px, c_int64_t) * 4_c_int64_t])
     forca = 0.35_dp / max(0.25_dp, real(escala_m, dp))
     !$omp parallel do schedule(static) collapse(2) &
-    !$omp& private(x, y, idx, u, v, r, g, b, alt, dhdu, dhdv, nx, ny, nz, inv) &
+    !$omp& private(x, y, idx, u, v, r, g, b, alt, dhdu, dhdv, alfa, nx, ny, nz, inv) &
     !$omp& if(int(largura, c_int64_t) * int(altura_px, c_int64_t) > 16384_c_int64_t)
     do y = 0, altura_px - 1
       do x = 0, largura - 1
         u = (real(x, dp) + 0.5_dp) / real(largura, dp)
         v = (real(y, dp) + 0.5_dp) / real(altura_px, dp)
         call material_campo(int(material), u, v, semente, 1.0_dp, &
-                            r, g, b, alt, dhdu, dhdv)
+                            r, g, b, alt, dhdu, dhdv, alfa)
         idx = (y * largura + x) * 4
         pc(idx + 1) = int(limitar(r) * 255.0_dp, 1)
         pc(idx + 2) = int(limitar(g) * 255.0_dp, 1)
         pc(idx + 3) = int(limitar(b) * 255.0_dp, 1)
-        pc(idx + 4) = int(-1, 1)
+        pc(idx + 4) = int(limitar(alfa) * 255.0_dp, 1)
         nx = -dhdu * forca; ny = -dhdv * forca; nz = 1.0_dp
         inv = 1.0_dp / sqrt(nx * nx + ny * ny + nz * nz)
         pn(idx + 1) = int((nx * inv * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
@@ -3463,7 +3467,7 @@ contains
     real(dp), intent(out) :: r, g, b, detx, dety
     real(dp) :: profundidade, altitude, pesos(6), soma, fino
     real(dp) :: r1, g1, b1, a1, gx1, gy1, r2, g2, b2, a2, gx2, gy2
-    real(dp) :: u, v, t
+    real(dp) :: u, v, t, lixo_alfa
     integer :: m, m1, m2
     profundidade = agua_nivel - h
     altitude = h - mar_m
@@ -3502,8 +3506,8 @@ contains
     fino = limitar(7.0_dp / max(1.0_dp, celula_m))
     fino = 0.15_dp + 0.85_dp * fino
     u = x_m / 24.0_dp; v = y_m / 24.0_dp
-    call material_campo(m1, u, v, 29_c_int64_t, fino, r1, g1, b1, a1, gx1, gy1)
-    call material_campo(m2, u, v, 29_c_int64_t, fino, r2, g2, b2, a2, gx2, gy2)
+    call material_campo(m1, u, v, 29_c_int64_t, fino, r1, g1, b1, a1, gx1, gy1, lixo_alfa)
+    call material_campo(m2, u, v, 29_c_int64_t, fino, r2, g2, b2, a2, gx2, gy2, lixo_alfa)
     r = r1 * (1.0_dp - t) + r2 * t
     g = g1 * (1.0_dp - t) + g2 * t
     b = b1 * (1.0_dp - t) + b2 * t

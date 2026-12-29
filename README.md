@@ -731,6 +731,11 @@ Validacao: tile periodico exato no campo Fortran, cor e
 altura em faixa, normal unitaria, variancia por material,
 determinismo e limite de nucleos 1 e 2 no smoke.
 
+Alfa da folha 0.12.1: o material folha ganhou alfa no canal
+A, zero no vao entre celulas e um dentro da folha, para o
+recorte da folhagem no 3D do EET sem apagar a folha do modelo
+da Haruna. Os outros oito materiais seguem opacos.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.
