@@ -51,6 +51,9 @@ module ishtar_nucleo
   public :: densidades_atm, fase_hg, fase_nuvem, sombra_terra
   public :: profundidade_optica, transmitancia_lut, preparar_transmitancia
   public :: perfil_nuvem, densidade_nuvem, genero_info, radiancia_ceu
+  public :: ponto_orvalho, base_convectiva_m, cobertura_base
+  public :: transicao_cobertura, tau_genero, definir_tempo_atm
+  public :: cobertura_estado, deslocamento_estado
   public :: N_GENEROS
   public :: dp
 
@@ -100,6 +103,23 @@ module ishtar_nucleo
        1.2_dp, 1.0_dp, 1.2_dp,   6.0_dp, 4.0_dp, 6.0_dp], [3, N_GENEROS])
   integer, parameter :: GEN_RUIDO(N_GENEROS) = [3, 2, 1, 2, 1, 1, 2, 1, 2, 2]
   integer, parameter :: GEN_PERFIL(N_GENEROS) = [1, 1, 1, 1, 1, 1, 1, 1, 2, 3]
+  ! Tempo atmosferico, decisao de Mateus com amigos especialistas
+  ! em 2026-12-29, credito generico: cada genero vira candidato, o
+  ! tempo decide quanto aparece e o vento para onde vai. Estado
+  ! guardado no nucleo: cobertura atual e alvo por genero, base e
+  ! topo ajustados de Cu e Cb, deslocamento acumulado por camada
+  ! e tempo de forma. So vale no render de genero 11, o ceu pelo
+  ! tempo; genero manual continua com a tabela dos especialistas.
+  logical, save :: tempo_ativo = .false.
+  logical, save :: tempo_render = .false.
+  real(dp), save :: cob_estado(N_GENEROS) = GEN_COB
+  real(dp), save :: cob_alvo(N_GENEROS) = GEN_COB
+  real(dp), save :: zb_estado(N_GENEROS) = GEN_ZB
+  real(dp), save :: zt_estado(N_GENEROS) = GEN_ZT
+  real(dp), save :: off_estado(2, N_GENEROS) = 0.0_dp
+  real(dp), save :: vento_camada(2, 3) = 0.0_dp
+  real(dp), save :: tempo_forma = 0.0_dp
+  real(dp), save :: pixel_rad = 0.012_dp
   ! Tabela de profundidade optica ate o topo da atmosfera por altitude
   ! e cosseno do zenite da direcao. Pre-calculo declarado: a integral
   ! direta continua em profundidade_optica e a validacao mede o erro
@@ -386,12 +406,140 @@ contains
     s = t * t * (3.0_dp - 2.0_dp * t)
   end function suavizar3
 
-  pure subroutine genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
+  ! Ponto de orvalho de Magnus, T em graus C, UR de 0 a 1.
+  pure function ponto_orvalho(t_c, ur) result(td)
+    real(dp), intent(in) :: t_c, ur
+    real(dp) :: td, gama
+    gama = log(max(1.0e-6_dp, min(1.0_dp, ur))) + &
+           17.62_dp * t_c / (243.12_dp + t_c)
+    td = 243.12_dp * gama / (17.62_dp - gama)
+  end function ponto_orvalho
+
+  pure function base_convectiva_m(t_c, ur) result(z)
+    real(dp), intent(in) :: t_c, ur
+    real(dp) :: z
+    z = 125.0_dp * (t_c - ponto_orvalho(t_c, ur))
+  end function base_convectiva_m
+
+  pure function cobertura_base(ur, urc) result(c)
+    real(dp), intent(in) :: ur, urc
+    real(dp) :: c
+    if (ur > urc) then
+      c = 1.0_dp - sqrt(max(0.0_dp, (1.0_dp - ur) / (1.0_dp - urc)))
+    else
+      c = 0.0_dp
+    end if
+  end function cobertura_base
+
+  pure function tau_genero(genero) result(tau)
+    integer, intent(in) :: genero
+    real(dp) :: tau
+    select case (genero)
+    case (9); tau = 600.0_dp
+    case (10); tau = 1800.0_dp
+    case (1); tau = 3600.0_dp
+    case default; tau = 7200.0_dp
+    end select
+  end function tau_genero
+
+  pure function transicao_cobertura(c, alvo, dt, tau) result(nova)
+    real(dp), intent(in) :: c, alvo, dt, tau
+    real(dp) :: nova
+    nova = c + (alvo - c) * (1.0_dp - exp(-max(0.0_dp, dt) / tau))
+  end function transicao_cobertura
+
+  function cobertura_estado(genero) result(c)
+    integer, intent(in) :: genero
+    real(dp) :: c
+    c = cob_estado(genero)
+  end function cobertura_estado
+
+  function deslocamento_estado(genero, eixo) result(v)
+    integer, intent(in) :: genero, eixo
+    real(dp) :: v
+    v = off_estado(eixo, genero)
+  end function deslocamento_estado
+
+  ! Define o tempo e avanca dt segundos simulados: cobertura anda
+  ! para o alvo com o tau de cada genero, deslocamento acumula o
+  ! vento da altura da camada, off = off + V(z) dt, nunca V t, e
+  ! a forma anda com o tempo. reiniciar poe cobertura no alvo e
+  ! zera deslocamento e forma, para preset novo em processo novo.
+  subroutine definir_tempo_atm(t_c, ur_b, ur_m, ur_a, gama_b, gama_m, &
+      gama_a, cape, subida, inversao, vento_b, vento_m, vento_a, &
+      elev_sol, dt, reiniciar)
+    real(dp), intent(in) :: t_c, ur_b, ur_m, ur_a
+    real(dp), intent(in) :: gama_b, gama_m, gama_a, cape, subida
+    real(dp), intent(in) :: vento_b(2), vento_m(2), vento_a(2)
+    real(dp), intent(in) :: elev_sol, dt
+    logical, intent(in) :: inversao, reiniciar
+    real(dp) :: zlcl, vento_g(2), meio
+    integer :: g
+    tempo_ativo = .true.
+    vento_camada(:, 1) = vento_b
+    vento_camada(:, 2) = vento_m
+    vento_camada(:, 3) = vento_a
+    zlcl = base_convectiva_m(t_c, ur_b)
+    cob_alvo = 0.0_dp
+    zb_estado = GEN_ZB; zt_estado = GEN_ZT
+    ! Ordem: 1 Ci, 2 Cc, 3 Cs, 4 Ac, 5 As, 6 Ns, 7 Sc, 8 St, 9 Cu, 10 Cb.
+    if (ur_a > 0.7_dp .and. subida <= 0.05_dp) &
+      cob_alvo(1) = cobertura_base(ur_a, 0.7_dp)
+    if (ur_a > 0.7_dp .and. gama_a > 6.0_dp) &
+      cob_alvo(2) = cobertura_base(ur_a, 0.7_dp)
+    if (ur_a > 0.7_dp .and. gama_a <= 6.0_dp .and. subida > 0.0_dp) &
+      cob_alvo(3) = cobertura_base(ur_a, 0.7_dp)
+    if (ur_m > 0.7_dp .and. gama_m > 6.0_dp) &
+      cob_alvo(4) = cobertura_base(ur_m, 0.7_dp)
+    if (ur_m > 0.7_dp .and. gama_m <= 6.0_dp .and. subida > 0.0_dp) &
+      cob_alvo(5) = cobertura_base(ur_m, 0.7_dp)
+    if (ur_b > 0.85_dp .and. ur_m > 0.85_dp .and. subida > 0.0_dp) &
+      cob_alvo(6) = min(cobertura_base(ur_b, 0.8_dp), &
+                        cobertura_base(ur_m, 0.7_dp) + 0.3_dp)
+    if (ur_b > 0.8_dp .and. inversao) &
+      cob_alvo(7) = min(cobertura_base(ur_b, 0.8_dp), 0.7_dp)
+    if (ur_b > 0.95_dp .and. gama_b <= 5.0_dp .and. &
+        sqrt(vento_b(1)**2 + vento_b(2)**2) < 5.0_dp) &
+      cob_alvo(8) = cobertura_base(ur_b, 0.8_dp)
+    if (elev_sol > 0.05_dp .and. gama_b > 7.0_dp .and. zlcl < 3000.0_dp) &
+      cob_alvo(9) = 0.35_dp * max(0.3_dp, min(1.0_dp, ur_b / 0.7_dp))
+    if (cape > 1000.0_dp .and. ur_m > 0.5_dp) cob_alvo(10) = 0.3_dp
+    zb_estado(9) = max(0.3_dp, min(3.0_dp, zlcl / 1000.0_dp))
+    zt_estado(9) = zb_estado(9) + 1.5_dp
+    zb_estado(10) = zb_estado(9)
+    zt_estado(10) = min(12.0_dp, zb_estado(10) + 3.0_dp + cape / 500.0_dp)
+    if (reiniciar) then
+      cob_estado = cob_alvo
+      off_estado = 0.0_dp
+      tempo_forma = 0.0_dp
+    end if
+    do g = 1, N_GENEROS
+      cob_estado(g) = transicao_cobertura(cob_estado(g), cob_alvo(g), &
+                                          dt, tau_genero(g))
+      meio = 0.5_dp * (zb_estado(g) + zt_estado(g))
+      if (meio < 2.5_dp) then
+        vento_g = vento_b
+      else if (meio < 6.0_dp) then
+        vento_g = vento_m
+      else
+        vento_g = vento_a
+      end if
+      if (g == 10) vento_g = 0.5_dp * (vento_b + vento_m)
+      off_estado(:, g) = off_estado(:, g) + vento_g * dt / 1000.0_dp
+    end do
+    tempo_forma = tempo_forma + max(0.0_dp, dt)
+  end subroutine definir_tempo_atm
+
+  subroutine genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
     integer, intent(in) :: genero
     real(dp), intent(out) :: zb, zt, sigma, cobertura, escala(3)
     integer, intent(out) :: ruido, perfil
     zb = GEN_ZB(genero); zt = GEN_ZT(genero); sigma = GEN_SIGMA(genero)
     cobertura = GEN_COB(genero); escala = GEN_L(:, genero)
+    if (tempo_ativo .and. tempo_render) then
+      zb = zb_estado(genero); zt = zt_estado(genero)
+      cobertura = cob_estado(genero)
+    end if
     ruido = GEN_RUIDO(genero); perfil = GEN_PERFIL(genero)
   end subroutine genero_info
 
@@ -495,20 +643,48 @@ contains
 
   ! Densidade relativa da nuvem no ponto local (x, h, z) em km, com h
   ! altitude. Fora da camada devolve zero. sigma_ext sai em 1/km.
-  pure subroutine densidade_nuvem(genero, x, h, z, semente, tempo, rho, sigma_ext)
+  subroutine densidade_nuvem(genero, x, h, z, semente, tempo, rho, sigma_ext)
     integer, intent(in) :: genero
     real(dp), intent(in) :: x, h, z, tempo
     integer(c_int64_t), intent(in) :: semente
     real(dp), intent(out) :: rho, sigma_ext
     real(dp) :: zb, zt, sigma, cobertura, escala(3), u, q(3), f, w, n, cob_u
-    integer :: ruido, perfil
+    real(dp) :: px, pz, pegada, feicao
+    integer :: ruido, perfil, oitavas
     rho = 0.0_dp; sigma_ext = 0.0_dp
     if (genero < 1 .or. genero > N_GENEROS) return
     call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
     if (h < zb .or. h > zt) return
+    if (cobertura <= 0.001_dp) return
     u = (h - zb) / (zt - zb)
-    ! Deriva com o tempo: escolha de apresentacao declarada, 36 km/h.
-    q = [(x - tempo * 0.01_dp) / escala(1), h / escala(2), z / escala(3)]
+    ! Oitavas menores que o pixel saem: pegada do pixel na nuvem
+    ! pela distancia ao observador, feicao da oitava escala/2^n.
+    pegada = pixel_rad * sqrt(x * x + z * z + (h - OBS_ALT)**2)
+    oitavas = 5
+    do while (oitavas > 2)
+      feicao = min(escala(1), escala(3)) / real(2**(oitavas - 1), dp)
+      if (feicao >= pegada) exit
+      oitavas = oitavas - 1
+    end do
+    if (tempo_ativo .and. tempo_render) then
+      px = x - off_estado(1, genero)
+      pz = z - off_estado(2, genero)
+      if (genero == 1) then
+        ! Cauda do cirrus: cristal cai a vq 0,5 m/s no cisalhamento
+        ! entre o topo e a media da camada, deslocamento em km.
+        px = px + (vento_camada(1, 3) - &
+          0.5_dp * (vento_camada(1, 2) + vento_camada(1, 3))) * &
+          (zt - h) / 0.5_dp
+        pz = pz + (vento_camada(2, 3) - &
+          0.5_dp * (vento_camada(2, 2) + vento_camada(2, 3))) * &
+          (zt - h) / 0.5_dp
+      end if
+      q = [px / escala(1), h / escala(2) + &
+           tempo_forma / (4.0_dp * tau_genero(genero)), pz / escala(3)]
+    else
+      ! Deriva com o tempo: escolha de apresentacao declarada, 36 km/h.
+      q = [(x - tempo * 0.01_dp) / escala(1), h / escala(2), z / escala(3)]
+    end if
     select case (ruido)
     case (2)
       ! Realizacao do ruido G, ajuste de forma de 2026-12-28 a pedido
@@ -528,6 +704,9 @@ contains
         if (perfil == 1) then
           qg = [0.85_dp * q(1), 0.90_dp * q(2), 0.85_dp * q(3)]
           peso_w = 0.38_dp; erosao = 0.08_dp
+          ! Stratocumulus liso demais lia como stratus: mais peso
+          ! de 1-Worley quebra a camada em rolos, ajuste de 2026-12-29.
+          if (genero == 7) peso_w = 0.55_dp
         else if (perfil == 3) then
           ! Cb e torre: achata menos que cumulo para nao fechar o ceu.
           qg = [0.70_dp * q(1), 0.85_dp * q(2), 0.70_dp * q(3)]
@@ -538,9 +717,12 @@ contains
         end if
         warp = fbm3_n(0.45_dp * qg(1), 0.45_dp * qg(2), &
                     0.45_dp * qg(3), semente, 97_c_int64_t, 2)
-        f = fbm3(qg(1) + 1.1_dp * (warp - 0.5_dp), qg(2), &
-                 qg(3) + 0.7_dp * (warp - 0.5_dp), semente, 71_c_int64_t)
+        f = fbm3_n(qg(1) + 1.1_dp * (warp - 0.5_dp), qg(2), &
+                 qg(3) + 0.7_dp * (warp - 0.5_dp), semente, 71_c_int64_t, oitavas)
         w = worley3(qg(1), qg(2), qg(3), semente, 83_c_int64_t)
+        ! Celula de Worley menor que a pegada do pixel pontilha o
+        ! horizonte: peso cai com a distancia, fBm assume.
+        peso_w = peso_w * min(1.0_dp, escala(1) / max(4.0_dp * pegada, 1.0e-9_dp))
         n = (1.0_dp - peso_w) * f + peso_w * (1.0_dp - w)
         detalhe = fbm3_n(3.1_dp * qg(1), 2.3_dp * qg(2), &
                        3.1_dp * qg(3), semente, 103_c_int64_t, 2)
@@ -548,7 +730,9 @@ contains
         ! Recalibra media e contraste da realizacao para a cobertura
         ! da tabela continuar valendo: sem isso menos Worley e a
         ! erosao derrubam a cauda acima do limiar 1-C.
-        if (perfil == 1) then
+        if (genero == 7) then
+          n = 0.60_dp + 1.30_dp * (n - 0.462_dp)
+        else if (perfil == 1) then
           n = 0.475_dp + 1.00_dp * (n - 0.462_dp)
         else if (perfil == 3) then
           n = 0.475_dp + 1.05_dp * (n - 0.455_dp)
@@ -557,10 +741,10 @@ contains
         end if
       end block
     case (3)
-      f = fbm3(0.5_dp * q(1), 0.5_dp * q(2), 0.5_dp * q(3), semente, 97_c_int64_t)
-      n = fbm3(q(1) + 2.0_dp * f, q(2), q(3), semente, 71_c_int64_t)**2
+      f = fbm3_n(0.5_dp * q(1), 0.5_dp * q(2), 0.5_dp * q(3), semente, 97_c_int64_t, oitavas)
+      n = fbm3_n(q(1) + 2.0_dp * f, q(2), q(3), semente, 71_c_int64_t, oitavas)**2
     case default
-      n = fbm3(q(1), q(2), q(3), semente, 71_c_int64_t)
+      n = fbm3_n(q(1), q(2), q(3), semente, 71_c_int64_t, oitavas)
     end select
     cob_u = cobertura
     if (perfil == 3) cob_u = cobertura * (1.0_dp + 0.8_dp * &
@@ -664,6 +848,34 @@ contains
       end do
     end do
     rad = rad_ceu
+    if (genero == 11) then
+      ! Ceu pelo tempo: candidatos de cima para baixo, cada um
+      ! compondo sobre o fundo ja integrado.
+      if (present(rad_zenite_in)) then
+        rad_zenite = rad_zenite_in
+      else
+        zenite = [0.0_dp, 1.0_dp, 0.0_dp]
+        call radiancia_ceu_sem_nuvem(zenite, s, passos_ceu, rad_zenite)
+      end if
+      block
+        integer, parameter :: ORDEM(10) = [1, 2, 3, 4, 5, 6, 10, 7, 8, 9]
+        ! Passos por genero no modo tempo: camada opaca fecha
+        ! cedo pelo tn, camada fina precisa de menos amostra.
+        integer, parameter :: PASSOS_TEMPO(10) = &
+          [12, 16, 12, 16, 8, 8, 12, 8, 24, 24]
+        integer :: gi
+        real(dp) :: fundo(3)
+        do gi = 1, 10
+          if (cob_estado(ORDEM(gi)) <= 0.005_dp) cycle
+          fundo = rad
+          call integrar_nuvem(origem, d, s, ORDEM(gi), semente, tempo, &
+                              max(4, PASSOS_TEMPO(ORDEM(gi)) * &
+                              passos_nuvem / 16), mu, fundo, &
+                              rad_zenite, rad)
+        end do
+      end block
+      return
+    end if
     if (genero < 1 .or. genero > N_GENEROS) return
     if (present(rad_zenite_in)) then
       rad_zenite = rad_zenite_in
@@ -694,16 +906,23 @@ contains
     real(dp) :: trans_sol(3), trans_vista(3), tau_obs(3), tau_ponto(3)
     real(dp) :: luz(3), amb(3), vis, pn, tau_s
     integer :: ruido, perfil, nseg, k, i, ordem
+    real(dp) :: jitter
     call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
     call segmentos_camada(origem, d, zb, zt, seg, nseg)
     ln = 0.0_dp; tn = 1.0_dp
     pn = fase_nuvem(mu)
+    ! Jitter do inicio do raio, rand por direcao e genero: passo
+    ! largo sem jitter listra o cumulus, ajuste de 2026-12-29.
+    jitter = hash3(int(d(1) * 8192.0_dp, c_int64_t), &
+                   int(d(2) * 8192.0_dp, c_int64_t), &
+                   int(d(3) * 8192.0_dp, c_int64_t), semente, &
+                   int(200 + genero, c_int64_t))
     do k = 1, nseg
       t0 = seg(1, k); t1 = seg(2, k)
       ds = (t1 - t0) / real(max(1, passos), dp)
       do i = 1, max(1, passos)
         if (tn < 0.001_dp) exit
-        t = t0 + (real(i, dp) - 0.5_dp) * ds
+        t = t0 + (real(i, dp) - 0.5_dp + 0.5_dp * (jitter - 0.5_dp)) * ds
         ponto = origem + t * d
         h = sqrt(dot_product(ponto, ponto)) - R_TERRA
         call densidade_nuvem(genero, ponto(1), h, ponto(3), semente, &
@@ -957,7 +1176,7 @@ contains
     if (tipo < 1_c_int .or. tipo > 4_c_int) then
       status = 2_c_int; return
     end if
-    if (genero < 0_c_int .or. genero > int(N_GENEROS, c_int)) then
+    if (genero < 0_c_int .or. genero > int(N_GENEROS + 1, c_int)) then
       status = 3_c_int; return
     end if
     call c_f_pointer(saida, px, [int(largura, c_int64_t) * int(altura_px, c_int64_t) * 4_c_int64_t])
@@ -965,6 +1184,8 @@ contains
     lx = cos(elev_s) * cos(azim_s)
     ly = cos(elev_s) * sin(azim_s)
     lz = sin(elev_s)
+    pixel_rad = 2.0_dp * PI / real(max(1, largura), dp)
+    tempo_render = (genero == int(N_GENEROS + 1, c_int))
     call preparar_transmitancia()
     sol = [lx, lz, ly]
     zenite = [0.0_dp, 1.0_dp, 0.0_dp]
@@ -1073,6 +1294,7 @@ contains
       passos_nuvem = 1
       if (genero >= 1 .and. genero <= N_GENEROS) &
         passos_nuvem = PASSOS_GENERO(genero)
+      if (genero == N_GENEROS + 1) passos_nuvem = 16
       call radiancia_ceu(d, sol, genero, semente, tempo, 32, &
                          passos_nuvem, rad, rad_zenite)
     end block
@@ -2550,3 +2772,33 @@ function ishtar_detectar_quedas(n, mundo_m, nivel, profundidade, vx, vy, &
   call detectar_quedas(n, mundo_m, nivel, profundidade, vx, vy, &
                        saida, max_saida, conta, status)
 end function ishtar_detectar_quedas
+
+! Tempo atmosferico: parametros em f64, vento por camada baixa,
+! media e alta em m/s, dt simulado em s, reiniciar 0 ou 1.
+! Coberturas atuais dos 10 generos saem em coberturas, f64[10].
+function ishtar_tempo_atm(t_c, ur_b, ur_m, ur_a, gama_b, gama_m, &
+    gama_a, cape, subida, inversao, vb_x, vb_z, vm_x, vm_z, &
+    va_x, va_z, elev_sol, dt, reiniciar, coberturas) &
+    bind(C, name="ishtar_tempo_atm") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, c_f_pointer
+  use ishtar_nucleo, only: definir_tempo_atm, cobertura_estado, dp
+  real(c_double), value :: t_c, ur_b, ur_m, ur_a, gama_b, gama_m
+  real(c_double), value :: gama_a, cape, subida, elev_sol, dt
+  real(c_double), value :: vb_x, vb_z, vm_x, vm_z, va_x, va_z
+  integer(c_int), value :: inversao, reiniciar
+  type(c_ptr), value :: coberturas
+  integer(c_int) :: status
+  real(c_double), pointer :: fc(:)
+  integer :: g
+  call definir_tempo_atm(real(t_c, dp), real(ur_b, dp), real(ur_m, dp), &
+    real(ur_a, dp), real(gama_b, dp), real(gama_m, dp), real(gama_a, dp), &
+    real(cape, dp), real(subida, dp), inversao /= 0_c_int, &
+    [real(vb_x, dp), real(vb_z, dp)], [real(vm_x, dp), real(vm_z, dp)], &
+    [real(va_x, dp), real(va_z, dp)], real(elev_sol, dp), &
+    real(dt, dp), reiniciar /= 0_c_int)
+  call c_f_pointer(coberturas, fc, [10])
+  do g = 1, 10
+    fc(g) = real(cobertura_estado(g), c_double)
+  end do
+  status = 0_c_int
+end function ishtar_tempo_atm

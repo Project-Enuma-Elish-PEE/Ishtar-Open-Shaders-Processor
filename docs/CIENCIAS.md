@@ -351,6 +351,50 @@ especie, mapa de Manning por leito real, fonte de entrada do rio
 para nao drenar, penumbra do disco solar com M amostras e mapa
 de horizonte para muitos horarios.
 
+## Tempo atmosferico e nuvens candidatas
+
+Decisao de Mateus com amigos especialistas em 2026-12-29, credito
+generico sem identificacao. Cada modelo vira candidato: o tempo
+decide quanto aparece, o vento para onde vai.
+
+```
+gama = ln(UR) + 17,62 T/(243,12+T)
+Td = 243,12 gama/(17,62-gama)
+zLCL = 125 (T-Td) m
+Gamma = -dT/dz K/km
+Cbase = 1 - sqrt((1-UR)/(1-URc)) se UR > URc, senao 0
+URc = 0,8 baixo, 0,7 medio e alto
+C = C + (Calvo-C)(1-exp(-dt/tau))
+off = off + V(z) dt, p = x-off
+q = (p.x/Lx, h/Ly + t/(4 tau), p.z/Lz)
+cirrus: p = x-off + (V(zt)-Vmed)(zt-h)/vq, vq = 0,5 m/s
+```
+
+Limiares iniciais para calibrar: Cu com sol aquecendo, Gamma
+baixo maior que 7 e zLCL menor que 3 km, alvo 0,35 menor no ar
+seco; Cb com CAPE maior que 1000 e UR media maior que 0,5, alvo
+0,3; St com UR baixa maior que 0,95, estavel e vento menor que
+5 m/s; Sc com UR baixa maior que 0,8 e inversao, alvo limitado a
+0,7; Ns com baixa e media umidas e ar subindo; As e Cs estaveis
+subindo; Ac e Cc com Gamma da camada maior que 6; Ci com UR alta
+maior que 0,7 sem subida forte. Estratos usam Cbase. Tau: Cu
+600 s, Cb 1800 s, Ci 3600 s, demais 7200 s.
+
+Adaptacoes declaradas: estavel e Gamma menor ou igual a 6 na
+camada, 5 embaixo para stratus; umido do Ns e UR maior que 0,85
+nas duas camadas; topo do Cu e zLCL mais 1,5 km e do Cb e zLCL
+mais 3 km mais CAPE/500 limitado a 12 km, sem sondagem de parcela
+completa; integracao de cima para baixo com passos por genero de
+8 a 24 no modo tempo; tau_s do Sol so do proprio genero. Jitter
+do raio, oitava menor que o pixel fora, peso do Worley caindo com
+a pegada e stratocumulus com mais 1-Worley sao realizacao de
+ruido e integracao, nao formula nova.
+
+Numeros medidos na validacao e no smoke estao no README, secao
+0.8.0. Perguntas para os amigos e para a Haruna: calibracao dos
+limiares, topo convectivo por parcela, sombra entre generos e
+nivel de precisao exigido.
+
 ## O que a Haruna provavelmente vai querer mudar
 
 - Limiares e cores de bioma contra o `biomes.rs` dela.

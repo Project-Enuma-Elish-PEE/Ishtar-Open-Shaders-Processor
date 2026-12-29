@@ -770,6 +770,68 @@ program validacao
   end block
   call checar("hibrido vento Hs Tp e massa grade particulas", erro, 0.01_dp)
 
+  ! Tempo atmosferico dos amigos de Mateus, 2026-12-29.
+  block
+    real(dp) :: e1
+    e1 = abs(ponto_orvalho(20.0_dp, 1.0_dp) - 20.0_dp)
+    e1 = max(e1, abs(ponto_orvalho(30.0_dp, 0.5_dp) - 18.4409_dp))
+    e1 = max(e1, abs(base_convectiva_m(30.0_dp, 0.5_dp) - 1444.9_dp) / 1000.0_dp)
+    write(*,'(a,f8.3,a,f9.1)') "  orvalho T30 UR0,5: ", &
+      ponto_orvalho(30.0_dp, 0.5_dp), " zLCL m: ", &
+      base_convectiva_m(30.0_dp, 0.5_dp)
+    call checar("ponto de orvalho e zLCL casos conhecidos", e1, 0.01_dp)
+    e1 = abs(cobertura_base(0.8_dp, 0.8_dp)) + &
+         abs(cobertura_base(1.0_dp, 0.8_dp) - 1.0_dp) + &
+         abs(cobertura_base(0.9_dp, 0.8_dp) - 0.292893_dp) + &
+         abs(cobertura_base(0.6_dp, 0.7_dp))
+    call checar("Cbase nos limites e no meio", e1, 1.0e-6_dp)
+    e1 = abs(transicao_cobertura(0.0_dp, 1.0_dp, 600.0_dp, &
+             tau_genero(9)) - 0.632121_dp)
+    e1 = e1 + abs(transicao_cobertura(0.2_dp, 0.8_dp, 0.0_dp, &
+                  tau_genero(1)) - 0.2_dp)
+    call checar("transicao exponencial com tau do genero", e1, 1.0e-6_dp)
+    ! Dia convectivo: Cu e Ci coexistem, resto fora.
+    call definir_tempo_atm(30.0_dp, 0.65_dp, 0.55_dp, 0.75_dp, &
+      8.5_dp, 7.0_dp, 5.0_dp, 600.0_dp, 0.0_dp, .false., &
+      [4.0_dp, 1.0_dp], [8.0_dp, 2.0_dp], [15.0_dp, 3.0_dp], &
+      0.9_dp, 0.0_dp, .true.)
+    write(*,'(a,f6.3,a,f6.3,a,f6.3)') "  convectivo Cu ", &
+      cobertura_estado(9), " Ci ", cobertura_estado(1), &
+      " Cb ", cobertura_estado(10)
+    e1 = abs(cobertura_estado(9) - 0.325_dp) + &
+         abs(cobertura_estado(1) - 0.087129_dp) + &
+         cobertura_estado(10) + cobertura_estado(8)
+    call checar("cenario convectivo Cu mais Ci", e1, 0.01_dp)
+    ! Vento variavel: deslocamento acumulado nao e V vezes t.
+    call definir_tempo_atm(30.0_dp, 0.65_dp, 0.55_dp, 0.75_dp, &
+      8.5_dp, 7.0_dp, 5.0_dp, 600.0_dp, 0.0_dp, .false., &
+      [10.0_dp, 0.0_dp], [8.0_dp, 2.0_dp], [15.0_dp, 3.0_dp], &
+      0.9_dp, 600.0_dp, .false.)
+    call definir_tempo_atm(30.0_dp, 0.65_dp, 0.55_dp, 0.75_dp, &
+      8.5_dp, 7.0_dp, 5.0_dp, 600.0_dp, 0.0_dp, .false., &
+      [0.0_dp, 0.0_dp], [8.0_dp, 2.0_dp], [15.0_dp, 3.0_dp], &
+      0.9_dp, 600.0_dp, .false.)
+    write(*,'(a,f8.3,a)') "  deslocamento Cu acumulado km: ", &
+      deslocamento_estado(9, 1), " (V final vezes t daria 0)"
+    e1 = abs(deslocamento_estado(9, 1) - 6.0_dp)
+    call checar("deslocamento acumulado com vento variavel", e1, 1.0e-9_dp)
+    ! Frente estratiforme: St, Sc, Ns, As e Cs juntos.
+    call definir_tempo_atm(18.0_dp, 0.97_dp, 0.95_dp, 0.85_dp, &
+      4.0_dp, 4.0_dp, 4.0_dp, 50.0_dp, 0.05_dp, .true., &
+      [3.0_dp, 0.0_dp], [6.0_dp, 1.0_dp], [12.0_dp, 2.0_dp], &
+      0.5_dp, 0.0_dp, .true.)
+    write(*,'(a,5f7.3)') "  frente St Sc Ns As Cs:", &
+      cobertura_estado(8), cobertura_estado(7), cobertura_estado(6), &
+      cobertura_estado(5), cobertura_estado(3)
+    e1 = 0.0_dp
+    if (cobertura_estado(8) < 0.5_dp) e1 = e1 + 1.0_dp
+    if (cobertura_estado(7) < 0.5_dp) e1 = e1 + 1.0_dp
+    if (cobertura_estado(6) < 0.5_dp) e1 = e1 + 1.0_dp
+    if (cobertura_estado(5) < 0.5_dp) e1 = e1 + 1.0_dp
+    if (cobertura_estado(3) < 0.2_dp) e1 = e1 + 1.0_dp
+    call checar("cenario frente estratiforme coexistindo", e1, 0.0_dp)
+  end block
+
   if (falhas == 0) then
     write(*,'(a)') "validacao: tudo passou"
   else

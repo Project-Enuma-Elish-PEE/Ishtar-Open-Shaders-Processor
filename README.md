@@ -408,6 +408,58 @@ Simplificacao principal declarada: Gerstner e normais nao empurram
 a agua; interacao de onda com margem ou objeto pediria Boussinesq.
 SPH so em close, custo maior, fora por ora.
 
+## Tempo atmosferico 0.8.0
+
+Decisao de Mateus com amigos especialistas em 2026-12-29, credito
+generico: cada genero vira candidato, o tempo atmosferico decide
+quanto cada um aparece e o vento decide para onde vai. Genero
+manual continua existindo; o genero `tempo` junta os candidatos
+coexistindo, integrados de cima para baixo sobre o mesmo fundo.
+
+Entrada declarada: temperatura em graus C, umidade relativa
+baixa, media e alta, gradiente termico por camada em K/km, CAPE,
+subida do ar, inversao e vento por camada em m/s. Presets
+`convectivo`, `tempestade`, `frente`, `cirrus` e `limpo`, com
+sobrescrita por `--temp`, `--ur-baixa`, `--ur-media`, `--ur-alta`,
+`--cape`, `--subida` e `--dt-sim`. Ponto de orvalho de Magnus,
+base convectiva zLCL = 125 (T - Td), cobertura base
+Cbase = 1 - sqrt((1-UR)/(1-URc)) com URc 0,8 embaixo e 0,7 no
+meio e em cima, limiares por genero como passados, para calibrar.
+Cu e Cb nascem em zLCL. Transicao suave
+C = C + (Calvo - C) (1 - exp(-dt/tau)), tau Cu 10 min, Cb 30 min,
+Ci 1 h e estratos 2 h. Movimento acumula o vento da altura da
+camada, off = off + V(z) dt, nunca V t, e a forma anda com
+t/(4 tau) na coordenada vertical do ruido. Cauda do cirrus pelo
+cisalhamento com queda de cristal a 0,5 m/s.
+
+Ajustes visuais da mesma rodada: jitter de rand por direcao no
+inicio do raio contra listra no cumulus, oitavas de fBm menores
+que a pegada do pixel fora e peso do Worley caindo com a distancia
+contra pontilhado no horizonte, stratocumulus com mais peso de
+1-Worley, contraste proprio e cobertura alvo limitada a 0,7 para
+quebrar em rolos em vez de ler como stratus.
+
+Validacao: orvalho T30 UR 0,5 da 18,441 graus e zLCL de 1444,9 m,
+Cbase zero no limiar e 1 saturado, transicao em um tau da 0,632,
+deslocamento acumulado com vento variavel de 6,0 km onde V final
+vezes t daria zero, convectivo com Cu 0,325 e Ci 0,087
+coexistindo, frente com St, Sc e Ns em 0,613, As em 0,592 e Cs em
+0,293. Tempos nesta VM, 512x256: convectivo 722 ms, frente
+1,33 s, tempestade 1,39 s, cirrus 281 ms, limpo 186 ms.
+Preview 192x96 de frente em 197 ms e panorama 1024x512
+convectivo em 2,26 s, uma vez por chave de cache. Amostras em
+`amostras/tempo-atm/`, antes e depois de cumulus, stratocumulus e
+cirrus mais os cinco cenarios, olhadas uma a uma.
+
+Limites: limiares sao iniciais para calibrar com os amigos, topo
+de Cu e Cb e aproximacao declarada por zLCL e CAPE sem sondagem
+completa, tau_s do Sol e so do proprio genero sem sombra de um
+genero sobre outro, e a apresentacao artistica satura o azul
+sobre o stratocumulus fisico cinza. Perguntas de calibracao:
+limiar de subida e de gradiente por camada, CAPE minimo do Cb e
+cobertura alvo dele, pista e vento por camada vindos do servidor
+ou do mundo, e topo convectivo por parcela com sondagem.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.

@@ -13,6 +13,14 @@ use std::time::{Duration, Instant};
 
 extern "C" {
     fn ishtar_versao() -> c_int;
+    fn ishtar_tempo_atm(
+        t_c: f64, ur_b: f64, ur_m: f64, ur_a: f64,
+        gama_b: f64, gama_m: f64, gama_a: f64, cape: f64,
+        subida: f64, inversao: c_int,
+        vb_x: f64, vb_z: f64, vm_x: f64, vm_z: f64,
+        va_x: f64, va_z: f64, elev_sol: f64, dt: f64,
+        reiniciar: c_int, coberturas: *mut f64,
+    ) -> c_int;
     fn ishtar_gerar_nuvem(
         tipo: c_int,
         semente: i64,
@@ -71,6 +79,8 @@ pub enum GeneroNuvem {
     Stratus = 8,
     Cumulus = 9,
     Cumulonimbus = 10,
+    /// Ceu pelo tempo atmosferico: generos candidatos coexistindo.
+    Tempo = 11,
 }
 
 impl GeneroNuvem {
@@ -87,12 +97,13 @@ impl GeneroNuvem {
             GeneroNuvem::Stratus => "stratus",
             GeneroNuvem::Cumulus => "cumulus",
             GeneroNuvem::Cumulonimbus => "cumulonimbus",
+            GeneroNuvem::Tempo => "tempo",
         }
     }
     pub fn de_nome(nome: &str) -> Option<GeneroNuvem> {
         GeneroNuvem::todos().into_iter().find(|g| g.nome() == nome)
     }
-    pub fn todos() -> [GeneroNuvem; 11] {
+    pub fn todos() -> [GeneroNuvem; 12] {
         [
             GeneroNuvem::SemNuvem,
             GeneroNuvem::Cirrus,
@@ -105,6 +116,7 @@ impl GeneroNuvem {
             GeneroNuvem::Stratus,
             GeneroNuvem::Cumulus,
             GeneroNuvem::Cumulonimbus,
+            GeneroNuvem::Tempo,
         ]
     }
     /// Os 10 generos da tabela, sem o `SemNuvem`.
@@ -124,6 +136,95 @@ impl GeneroNuvem {
     }
 }
 
+/// Tempo atmosferico declarado, decisao de Mateus com amigos
+/// especialistas em 2026-12-29: cada genero vira candidato, o
+/// tempo decide quanto aparece e o vento para onde vai. O calculo
+/// vive no Fortran; aqui so os parametros e os presets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TempoAtmosferico {
+    pub temp_c: f64,
+    /// Umidade relativa baixa, media e alta, 0 a 1.
+    pub ur: [f64; 3],
+    /// Gradiente termico -dT/dz por camada, K/km.
+    pub gama: [f64; 3],
+    pub cape: f64,
+    /// Subida do ar em m/s, positivo subindo.
+    pub subida: f64,
+    pub inversao: bool,
+    /// Vento por camada baixa, media e alta, m/s em x e z.
+    pub vento: [[f64; 2]; 3],
+    /// Segundos simulados a avancar neste pedido: cobertura anda
+    /// para o alvo e deslocamento acumula o vento da camada.
+    pub dt_sim: f64,
+    /// Cobertura comeca no alvo e deslocamento zera.
+    pub reiniciar: bool,
+}
+
+impl TempoAtmosferico {
+    pub fn preset(nome: &str) -> Option<TempoAtmosferico> {
+        let base = TempoAtmosferico {
+            temp_c: 25.0, ur: [0.6, 0.5, 0.4], gama: [6.5, 6.5, 6.5],
+            cape: 200.0, subida: 0.0, inversao: false,
+            vento: [[4.0, 1.0], [8.0, 2.0], [15.0, 3.0]],
+            dt_sim: 0.0, reiniciar: true,
+        };
+        match nome {
+            "convectivo" => Some(TempoAtmosferico {
+                temp_c: 30.0, ur: [0.65, 0.55, 0.75],
+                gama: [8.5, 7.0, 5.0], cape: 600.0, ..base }),
+            "tempestade" => Some(TempoAtmosferico {
+                temp_c: 31.0, ur: [0.78, 0.7, 0.8],
+                gama: [8.0, 7.5, 6.0], cape: 2200.0, subida: 0.1,
+                vento: [[6.0, 2.0], [12.0, 4.0], [22.0, 6.0]], ..base }),
+            "frente" => Some(TempoAtmosferico {
+                temp_c: 18.0, ur: [0.97, 0.95, 0.85],
+                gama: [4.0, 4.0, 4.0], cape: 50.0, subida: 0.05,
+                inversao: true,
+                vento: [[3.0, 0.0], [6.0, 1.0], [12.0, 2.0]], ..base }),
+            "cirrus" => Some(TempoAtmosferico {
+                temp_c: 24.0, ur: [0.45, 0.4, 0.88],
+                gama: [6.0, 6.0, 5.0], cape: 100.0,
+                vento: [[3.0, 0.0], [7.0, 1.0], [25.0, 8.0]], ..base }),
+            "limpo" => Some(TempoAtmosferico {
+                temp_c: 26.0, ur: [0.4, 0.3, 0.25],
+                gama: [6.0, 6.0, 6.0], cape: 50.0, ..base }),
+            _ => None,
+        }
+    }
+    pub fn presets() -> [&'static str; 5] {
+        ["convectivo", "tempestade", "frente", "cirrus", "limpo"]
+    }
+    fn chave_bits(&self) -> [u64; 20] {
+        [self.temp_c.to_bits(), self.ur[0].to_bits(), self.ur[1].to_bits(),
+         self.ur[2].to_bits(), self.gama[0].to_bits(), self.gama[1].to_bits(),
+         self.gama[2].to_bits(), self.cape.to_bits(), self.subida.to_bits(),
+         self.inversao as u64, self.vento[0][0].to_bits(),
+         self.vento[0][1].to_bits(), self.vento[1][0].to_bits(),
+         self.vento[1][1].to_bits(), self.vento[2][0].to_bits(),
+         self.vento[2][1].to_bits(), self.dt_sim.to_bits(),
+         self.reiniciar as u64, 0, 0]
+    }
+}
+
+/// Aplica o tempo no nucleo Fortran e devolve a cobertura atual
+/// dos 10 generos, na ordem da tabela.
+pub fn definir_tempo_atm(tempo: &TempoAtmosferico, elev_sol: f64) -> [f64; 10] {
+    let mut coberturas = [0.0f64; 10];
+    unsafe {
+        ishtar_tempo_atm(
+            tempo.temp_c, tempo.ur[0], tempo.ur[1], tempo.ur[2],
+            tempo.gama[0], tempo.gama[1], tempo.gama[2], tempo.cape,
+            tempo.subida, tempo.inversao as c_int,
+            tempo.vento[0][0], tempo.vento[0][1],
+            tempo.vento[1][0], tempo.vento[1][1],
+            tempo.vento[2][0], tempo.vento[2][1],
+            elev_sol, tempo.dt_sim, tempo.reiniciar as c_int,
+            coberturas.as_mut_ptr(),
+        );
+    }
+    coberturas
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Pedido {
     pub tipo: Tipo,
@@ -134,6 +235,8 @@ pub struct Pedido {
     pub sol_elev: f32,
     pub sol_azim: f32,
     pub genero_nuvem: GeneroNuvem,
+    /// Tempo atmosferico, so usado com genero Tempo.
+    pub tempo_atm: Option<TempoAtmosferico>,
 }
 
 impl Pedido {
@@ -147,6 +250,7 @@ impl Pedido {
             sol_elev: 0.9,
             sol_azim: 0.7,
             genero_nuvem: GeneroNuvem::Cumulus,
+            tempo_atm: None,
         }
     }
     fn chave(&self) -> Chave {
@@ -159,6 +263,7 @@ impl Pedido {
             sol_elev: self.sol_elev.to_bits(),
             sol_azim: self.sol_azim.to_bits(),
             genero_nuvem: self.genero_nuvem,
+            tempo_atm: self.tempo_atm.map(|t| t.chave_bits()),
         }
     }
 }
@@ -173,6 +278,7 @@ struct Chave {
     sol_elev: u32,
     sol_azim: u32,
     genero_nuvem: GeneroNuvem,
+    tempo_atm: Option<[u64; 20]>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +332,11 @@ pub fn versao_nucleo() -> i32 {
 pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
     if pedido.largura == 0 || pedido.altura == 0 {
         return Err("dimensao zero".to_string());
+    }
+    if pedido.genero_nuvem == GeneroNuvem::Tempo {
+        if let Some(tempo) = &pedido.tempo_atm {
+            definir_tempo_atm(tempo, pedido.sol_elev as f64);
+        }
     }
     let inicio = Instant::now();
     let mut rgba = vec![0u8; (pedido.largura as usize) * (pedido.altura as usize) * 4];
@@ -995,6 +1106,7 @@ fn gerar_campos_modo(
             sol_elev,
             sol_azim,
             genero_nuvem: GeneroNuvem::SemNuvem,
+            tempo_atm: None,
         },
         rgba,
         tempo_geracao: inicio.elapsed(),

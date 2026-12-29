@@ -1,7 +1,7 @@
 use ishtar::{
     comprimir, cor_copa, descomprimir, desenhar_arvores, escrever_png, fnv1a64, gerar,
     gerar_campos, mapa_normal_agua, superficie_agua, versao_nucleo, CamposEnki, GeneroNuvem,
-    MarcaArvore, Mecanismo, Pedido, Tipo,
+    definir_tempo_atm, MarcaArvore, Mecanismo, Pedido, TempoAtmosferico, Tipo,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -348,8 +348,46 @@ fn comando_smoke() -> i32 {
             );
         }
         checar(
-            "onze ceus, onze buffers distintos",
+            "doze ceus, doze buffers distintos",
             hashes.len() == GeneroNuvem::todos().len(),
+        );
+    }
+
+    // Tempo atmosferico: presets decidem candidatos coexistindo.
+    {
+        let conv = TempoAtmosferico::preset("convectivo").unwrap();
+        let cob = definir_tempo_atm(&conv, 0.9);
+        checar(
+            &format!("tempo convectivo Cu {:.3} Ci {:.3} Cb {:.3}", cob[8], cob[0], cob[9]),
+            (cob[8] - 0.325).abs() < 0.01 && cob[0] > 0.05 && cob[9] == 0.0,
+        );
+        let frente = TempoAtmosferico::preset("frente").unwrap();
+        let cob = definir_tempo_atm(&frente, 0.5);
+        checar(
+            &format!("tempo frente St {:.3} Sc {:.3} Ns {:.3} As {:.3}", cob[7], cob[6], cob[5], cob[4]),
+            cob[7] > 0.5 && cob[6] > 0.5 && cob[5] > 0.5 && cob[4] > 0.5,
+        );
+        let mut hashes = std::collections::HashSet::new();
+        for preset in TempoAtmosferico::presets() {
+            let mut pedido = Pedido::novo(Tipo::Ceu, 7, 192, 96);
+            pedido.sol_elev = 0.5;
+            pedido.sol_azim = 0.7;
+            pedido.genero_nuvem = GeneroNuvem::Tempo;
+            pedido.tempo_atm = TempoAtmosferico::preset(preset);
+            let t = gerar(pedido).unwrap();
+            hashes.insert(fnv1a64(&t.rgba));
+        }
+        checar("cinco presets de tempo, cinco ceus distintos", hashes.len() == 5);
+        // Transicao: frente para convectivo em 10 min, Cu anda e
+        // estrato segura, tau diferente por genero.
+        definir_tempo_atm(&TempoAtmosferico::preset("frente").unwrap(), 0.5);
+        let mut troca = TempoAtmosferico::preset("convectivo").unwrap();
+        troca.reiniciar = false;
+        troca.dt_sim = 600.0;
+        let cob = definir_tempo_atm(&troca, 0.9);
+        checar(
+            &format!("transicao 10 min Cu {:.3} St {:.3}", cob[8], cob[7]),
+            cob[8] > 0.15 && cob[7] > 0.4,
         );
     }
 
@@ -453,10 +491,27 @@ fn comando_gerar(args: &[String]) -> i32 {
             "--genero" => match GeneroNuvem::de_nome(&v) {
                 Some(g) => pedido.genero_nuvem = g,
                 None => {
-                    eprintln!("genero desconhecido {v} (sem-nuvem|cirrus|cirrocumulus|cirrostratus|altocumulus|altostratus|nimbostratus|stratocumulus|stratus|cumulus|cumulonimbus)");
+                    eprintln!("genero desconhecido {v} (sem-nuvem|cirrus|cirrocumulus|cirrostratus|altocumulus|altostratus|nimbostratus|stratocumulus|stratus|cumulus|cumulonimbus|tempo)");
                     return 2;
                 }
             },
+            "--tempo-atm" => match TempoAtmosferico::preset(&v) {
+                Some(t) => {
+                    pedido.genero_nuvem = GeneroNuvem::Tempo;
+                    pedido.tempo_atm = Some(t);
+                }
+                None => {
+                    eprintln!("preset de tempo desconhecido {v} (convectivo|tempestade|frente|cirrus|limpo)");
+                    return 2;
+                }
+            },
+            "--temp" => if let Some(t) = &mut pedido.tempo_atm { t.temp_c = num(&v) as f64; },
+            "--ur-baixa" => if let Some(t) = &mut pedido.tempo_atm { t.ur[0] = num(&v) as f64; },
+            "--ur-media" => if let Some(t) = &mut pedido.tempo_atm { t.ur[1] = num(&v) as f64; },
+            "--ur-alta" => if let Some(t) = &mut pedido.tempo_atm { t.ur[2] = num(&v) as f64; },
+            "--cape" => if let Some(t) = &mut pedido.tempo_atm { t.cape = num(&v) as f64; },
+            "--subida" => if let Some(t) = &mut pedido.tempo_atm { t.subida = num(&v) as f64; },
+            "--dt-sim" => if let Some(t) = &mut pedido.tempo_atm { t.dt_sim = num(&v) as f64; t.reiniciar = false; },
             "--out" => out = PathBuf::from(&v),
             outro => {
                 eprintln!("opcao desconhecida {outro}");
@@ -557,6 +612,7 @@ fn comando_generos() -> i32 {
         ("stratus", "Stratus: 0,3 a 0,7 km, nevoeiro em camada"),
         ("cumulus", "Cumulus: 1 a 2,5 km, nuvens de bom tempo"),
         ("cumulonimbus", "Cumulonimbus: 1 a 12 km, torre de tempestade"),
+        ("tempo", "Tempo: generos candidatos pelo tempo atmosferico"),
     ] {
         println!("{nome}|{desc}");
     }
@@ -574,6 +630,10 @@ fn comando_params() -> i32 {
         "sol|sol_elev|decimal|0.9",
         "sol|sol_azim|decimal|0.7",
         "nuvem|genero|texto|cumulus",
+        "tempo|preset|texto|convectivo",
+        "tempo|temp_c|decimal|30.0",
+        "tempo|ur_baixa|decimal|0.65",
+        "tempo|cape|decimal|600.0",
     ] {
         println!("{linha}");
     }
@@ -591,7 +651,7 @@ fn main() {
         Some("smoke") => comando_smoke(),
         Some("bench") => comando_bench(),
         _ => {
-            eprintln!("uso: ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R]  [--sol-azim R] [--genero nome] [--out saida.png]");
+            eprintln!("uso: ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R] [--sol-azim R] [--genero nome] [--tempo-atm preset] [--temp C] [--ur-baixa F] [--ur-media F] [--ur-alta F] [--cape J] [--subida M] [--dt-sim S] [--out saida.png]");
             eprintln!("     ishtar amostras [dir] | tipos | generos | params | smoke | bench");
             2
         }

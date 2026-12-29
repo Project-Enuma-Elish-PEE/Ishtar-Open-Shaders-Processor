@@ -54,7 +54,9 @@ public final class IshtarPreview extends JFrame {
     private static final String[] TIPOS_PADRAO = {"ceu", "agua", "iluminacao", "tipo"};
     private static final String[] GENEROS_PADRAO = {"sem-nuvem", "cirrus", "cirrocumulus",
         "cirrostratus", "altocumulus", "altostratus", "nimbostratus", "stratocumulus",
-        "stratus", "cumulus", "cumulonimbus"};
+        "stratus", "cumulus", "cumulonimbus", "tempo"};
+    private static final String[] PRESETS_TEMPO = {"manual", "convectivo",
+        "tempestade", "frente", "cirrus", "limpo"};
     private static final Path CONFIG = Path.of("ishtar.properties");
 
     private final Properties cfg = new Properties();
@@ -79,6 +81,13 @@ public final class IshtarPreview extends JFrame {
     private final JLabel solAzimValor = new JLabel("0.70");
     private final JCheckBox aoVivo = new JCheckBox("Preview ao vivo ao mudar parâmetro", true);
     private final JCheckBox animar = new JCheckBox("Animar tempo (água e nuvem)", false);
+    private final JComboBox<String> presetTempo = new JComboBox<>(PRESETS_TEMPO);
+    private final JSpinner tempAr = spin(30.0, -20.0, 45.0, 0.5, "0.0");
+    private final JSpinner urBaixa = spin(0.65, 0.0, 1.0, 0.01, "0.00");
+    private final JSpinner urMedia = spin(0.55, 0.0, 1.0, 0.01, "0.00");
+    private final JSpinner urAlta = spin(0.75, 0.0, 1.0, 0.01, "0.00");
+    private final JSpinner cape = spin(600.0, 0.0, 5000.0, 50.0, "0");
+    private final JSpinner dtSim = spin(0.0, 0.0, 86400.0, 60.0, "0");
 
     // ---- ações e saída ----
     private final JButton gerar = new JButton("Gerar");
@@ -143,6 +152,13 @@ public final class IshtarPreview extends JFrame {
         solElev.setValue((int) Math.round(doubleCfg("solElev", 0.9) * 100));
         solAzim.setValue((int) Math.round(doubleCfg("solAzim", 0.7) * 100));
         aoVivo.setSelected(Boolean.parseBoolean(cfg.getProperty("aoVivo", "true")));
+        presetTempo.setSelectedItem(cfg.getProperty("presetTempo", "manual"));
+        tempAr.setValue(doubleCfg("tempAr", 30.0));
+        urBaixa.setValue(doubleCfg("urBaixa", 0.65));
+        urMedia.setValue(doubleCfg("urMedia", 0.55));
+        urAlta.setValue(doubleCfg("urAlta", 0.75));
+        cape.setValue(doubleCfg("cape", 600.0));
+        dtSim.setValue(doubleCfg("dtSim", 0.0));
         logFont = (int) longCfg("logFont", 12);
 
         setDefaultCloseOperation(EXIT_ON_CLOSE);
@@ -235,6 +251,13 @@ public final class IshtarPreview extends JFrame {
         cfg.setProperty("solElev", String.valueOf(solElev.getValue() / 100.0));
         cfg.setProperty("solAzim", String.valueOf(solAzim.getValue() / 100.0));
         cfg.setProperty("aoVivo", String.valueOf(aoVivo.isSelected()));
+        cfg.setProperty("presetTempo", String.valueOf(presetTempo.getSelectedItem()));
+        cfg.setProperty("tempAr", String.valueOf(num(tempAr).doubleValue()));
+        cfg.setProperty("urBaixa", String.valueOf(num(urBaixa).doubleValue()));
+        cfg.setProperty("urMedia", String.valueOf(num(urMedia).doubleValue()));
+        cfg.setProperty("urAlta", String.valueOf(num(urAlta).doubleValue()));
+        cfg.setProperty("cape", String.valueOf(num(cape).doubleValue()));
+        cfg.setProperty("dtSim", String.valueOf(num(dtSim).doubleValue()));
         cfg.setProperty("logFont", String.valueOf(logFont));
     }
 
@@ -351,6 +374,14 @@ public final class IshtarPreview extends JFrame {
         y = section(p, "Céu", y);
         y = row(p, "Gênero de nuvem", genero, y);
         y = row(p, "", generoDesc, y);
+        y = section(p, "Tempo atmosférico (nuvens candidatas)", y);
+        y = row(p, "Preset de tempo", presetTempo, y);
+        y = row(p, "Temperatura do ar (°C)", tempAr, y);
+        y = row(p, "Umidade baixa / média / alta", urBaixa, y);
+        y = row(p, "", urMedia, y);
+        y = row(p, "", urAlta, y);
+        y = row(p, "CAPE (J/kg)", cape, y);
+        y = row(p, "Avançar tempo simulado (s)", dtSim, y);
         y = section(p, "Preview", y);
         y = row(p, "", aoVivo, y);
         y = section(p, "Saída", y);
@@ -829,6 +860,19 @@ public final class IshtarPreview extends JFrame {
             "--sol-azim", String.format(Locale.ROOT, "%.2f", solAzim.getValue() / 100.0),
             "--genero", g,
             "--out", saida.toString()));
+        if (!"manual".equals(String.valueOf(presetTempo.getSelectedItem()))) {
+            comando.addAll(List.of("--tempo-atm",
+                String.valueOf(presetTempo.getSelectedItem()),
+                "--temp", String.format(Locale.ROOT, "%.1f", num(tempAr).doubleValue()),
+                "--ur-baixa", String.format(Locale.ROOT, "%.2f", num(urBaixa).doubleValue()),
+                "--ur-media", String.format(Locale.ROOT, "%.2f", num(urMedia).doubleValue()),
+                "--ur-alta", String.format(Locale.ROOT, "%.2f", num(urAlta).doubleValue()),
+                "--cape", String.format(Locale.ROOT, "%.0f", num(cape).doubleValue())));
+            if (num(dtSim).doubleValue() > 0) {
+                comando.addAll(List.of("--dt-sim",
+                    String.format(Locale.ROOT, "%.0f", num(dtSim).doubleValue())));
+            }
+        }
         startEngine(comando, "gerar " + t, () -> {
             showImage(saida);
             refreshSamples();
