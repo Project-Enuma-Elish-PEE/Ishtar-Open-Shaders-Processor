@@ -1312,6 +1312,40 @@ program validacao
   end block
 
 
+  ! Materiais procedurais: tile periodico exato no campo, altura
+  ! em faixa, cor em faixa e limite de nucleos aplicado.
+  block
+    real(dp) :: r1, g1, b1, a1, gx1, gy1, r2, g2, b2, a2, gx2, gy2
+    real(dp) :: erro_tile, erro_faixa, t
+    integer :: mat, ii, aplicado
+    erro_tile = 0.0_dp; erro_faixa = 0.0_dp
+    do mat = 1, 9
+      do ii = 0, 32
+        t = real(ii, dp) / 32.0_dp
+        call material_campo(mat, 0.0_dp, t, 7_c_int64_t, 1.0_dp, &
+                            r1, g1, b1, a1, gx1, gy1)
+        call material_campo(mat, 1.0_dp, t, 7_c_int64_t, 1.0_dp, &
+                            r2, g2, b2, a2, gx2, gy2)
+        erro_tile = max(erro_tile, abs(r1 - r2), abs(g1 - g2), &
+                        abs(b1 - b2), abs(a1 - a2))
+        call material_campo(mat, t, 0.0_dp, 7_c_int64_t, 1.0_dp, &
+                            r1, g1, b1, a1, gx1, gy1)
+        call material_campo(mat, t, 1.0_dp, 7_c_int64_t, 1.0_dp, &
+                            r2, g2, b2, a2, gx2, gy2)
+        erro_tile = max(erro_tile, abs(r1 - r2), abs(g1 - g2), &
+                        abs(b1 - b2), abs(a1 - a2))
+        erro_faixa = max(erro_faixa, -min(r1, g1, b1, a1), &
+                         max(r1, g1, b1, a1) - 1.0_dp)
+      end do
+    end do
+    call checar("material tile periodico fecha", erro_tile, 1.0e-9_dp)
+    call checar("material cor e altura em faixa", erro_faixa, 0.0_dp)
+    call definir_nucleos(1, aplicado)
+    call checar("definir nucleos 1", real(abs(aplicado - 1), dp), 0.0_dp)
+    call definir_nucleos(2, aplicado)
+    call checar("definir nucleos 2", real(abs(aplicado - 2), dp), 0.0_dp)
+  end block
+
   if (falhas == 0) then
     write(*,'(a)') "validacao: tudo passou"
   else

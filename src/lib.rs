@@ -1106,6 +1106,17 @@ extern "C" {
         tempo: c_float,
         saida: *mut c_void,
     ) -> c_int;
+    fn ishtar_gerar_material(
+        material: c_int,
+        semente: i64,
+        largura: c_int,
+        altura_px: c_int,
+        escala_m: c_float,
+        saida_cor: *mut c_void,
+        saida_normal: *mut c_void,
+    ) -> c_int;
+    fn ishtar_definir_nucleos(n: c_int) -> c_int;
+    fn ishtar_nucleos_atual() -> c_int;
 }
 
 fn conferir_campos(campos: &CamposEnki) -> Result<usize, String> {
@@ -1590,6 +1601,106 @@ pub fn mapa_normal_agua(
     })
 }
 
+
+/// Material procedural da Ishtar, pedido de Mateus em 2026-12-29:
+/// textura por superficie em vez de cor chapada. A ordem e
+/// contrato com o Fortran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum Material {
+    Grama = 1,
+    Terra = 2,
+    Areia = 3,
+    Pedra = 4,
+    Rocha = 5,
+    Neve = 6,
+    Tronco = 7,
+    Copa = 8,
+    Folha = 9,
+}
+
+impl Material {
+    pub fn nome(self) -> &'static str {
+        match self {
+            Material::Grama => "grama",
+            Material::Terra => "terra",
+            Material::Areia => "areia",
+            Material::Pedra => "pedra",
+            Material::Rocha => "rocha",
+            Material::Neve => "neve",
+            Material::Tronco => "tronco",
+            Material::Copa => "copa",
+            Material::Folha => "folha",
+        }
+    }
+    pub fn de_nome(nome: &str) -> Option<Material> {
+        Material::todos().into_iter().find(|m| m.nome() == nome)
+    }
+    pub fn todos() -> [Material; 9] {
+        [
+            Material::Grama, Material::Terra, Material::Areia,
+            Material::Pedra, Material::Rocha, Material::Neve,
+            Material::Tronco, Material::Copa, Material::Folha,
+        ]
+    }
+}
+
+/// Cor e normal de um material, tile periodico fechando nas
+/// bordas, normal derivada do campo de altura do material.
+pub struct TexturaMaterial {
+    pub material: Material,
+    pub cor: Textura,
+    pub normal: Textura,
+}
+
+pub fn gerar_material(
+    material: Material,
+    semente: i64,
+    largura: u32,
+    altura: u32,
+    escala_m: f32,
+) -> Result<TexturaMaterial, String> {
+    if largura == 0 || altura == 0 || !escala_m.is_finite() || escala_m <= 0.0 {
+        return Err("dimensao ou escala invalida no material".to_string());
+    }
+    let inicio = Instant::now();
+    let mut cor = vec![0u8; (largura * altura * 4) as usize];
+    let mut normal = vec![0u8; (largura * altura * 4) as usize];
+    let status = unsafe {
+        ishtar_gerar_material(
+            material as c_int,
+            semente,
+            largura as c_int,
+            altura as c_int,
+            escala_m,
+            cor.as_mut_ptr() as *mut c_void,
+            normal.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status != 0 {
+        return Err(format!("nucleo Fortran retornou status {status} no material"));
+    }
+    let tempo = inicio.elapsed();
+    let pedido = Pedido::novo(Tipo::Classificacao, semente, largura, altura);
+    Ok(TexturaMaterial {
+        material,
+        cor: Textura { pedido, rgba: cor, tempo_geracao: tempo },
+        normal: Textura { pedido, rgba: normal, tempo_geracao: tempo },
+    })
+}
+
+/// Limite de nucleos do OpenMP no nucleo Fortran: vale para os
+/// lacos paralelos de geracao, ceu, sombra, fluxo e material.
+/// Devolve o aplicado. GPU e processo externo nao sao limitados
+/// por aqui.
+pub fn definir_nucleos(n: usize) -> usize {
+    unsafe { ishtar_definir_nucleos(n.max(1) as c_int).max(1) as usize }
+}
+
+pub fn nucleos_atual() -> usize {
+    unsafe { ishtar_nucleos_atual().max(1) as usize }
+}
+
 /// Gera textura de tipo, ou tipo iluminado, direto dos campos do Enki.
 /// O calculo continua no Fortran, inclusive a agua pela regra da
 /// Ishtar. Limiares de bioma sao escolha artistica declarada no
@@ -1762,6 +1873,16 @@ pub fn cor_copa(especie: &str) -> [u8; 3] {
     }
 }
 
+fn hash_marca(semente: i64, x: i64, y: i64) -> f32 {
+    let mut h = (semente as u64)
+        ^ (x as u64).wrapping_mul(0x9E3779B97F4A7C15)
+        ^ (y as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58476D1CE4E5B9);
+    h ^= h >> 32;
+    (h % 10000) as f32 / 10000.0
+}
+
 /// Desenha as arvores geradas pelo Enki sobre uma textura base, como
 /// marcador circular de copa: circulo cheio na cor da especie, borda
 /// mais escura, raio pela escala da arvore e pelo tamanho da textura.
@@ -1795,9 +1916,25 @@ pub fn desenhar_arvores(mut base: Textura, marcas: &[MarcaArvore], atenuar_fundo
             continue;
         }
         let copa = cor_copa(marca.especie);
-        for dj in -raio..=raio {
+        // Copa texturizada: aglomerados por hash de bloco e grao
+        // por pixel, borda irregular por angulo, tronco curto
+        // marrom embaixo do centro. Centro mantem a cor da
+        // especie exata, contrato dos testes e da legenda.
+        let semente_marca = marca.i as i64 * 73856093
+            ^ marca.j as i64 * 19349663
+            ^ marca.especie.len() as i64 * 83492791;
+        for dj in -raio..=raio + raio / 2 {
             for di in -raio..=raio {
-                if di * di + dj * dj > raio * raio {
+                let ang = (dj as f32).atan2(di as f32);
+                let irregular = 0.82
+                    + 0.30 * hash_marca(semente_marca, (ang * 4.0) as i64, 7);
+                if dj <= raio
+                    && (di * di + dj * dj) as f32
+                        > (raio as f32 * irregular) * (raio as f32 * irregular)
+                {
+                    continue;
+                }
+                if dj > raio && di.abs() > (raio / 5).max(1) {
                     continue;
                 }
                 let i = marca.i as i64 + di;
@@ -1809,11 +1946,32 @@ pub fn desenhar_arvores(mut base: Textura, marcas: &[MarcaArvore], atenuar_fundo
                 if k + 3 >= base.rgba.len() {
                     continue;
                 }
+                if dj > raio {
+                    let casca = 0.75
+                        + 0.45 * hash_marca(semente_marca, di as i64 * 3, dj as i64);
+                    base.rgba[k] = (96.0 * casca).min(255.0) as u8;
+                    base.rgba[k + 1] = (62.0 * casca).min(255.0) as u8;
+                    base.rgba[k + 2] = (38.0 * casca).min(255.0) as u8;
+                    base.rgba[k + 3] = 255;
+                    continue;
+                }
+                let bloco = hash_marca(
+                    semente_marca,
+                    (di.div_euclid(2)) as i64,
+                    (dj.div_euclid(2)) as i64,
+                );
+                let grao = hash_marca(semente_marca, di as i64 * 7, dj as i64 * 13);
                 let borda = di * di + dj * dj > (raio - 1) * (raio - 1);
-                let fator = if borda { 0.65 } else { 1.0 };
-                base.rgba[k] = (copa[0] as f32 * fator) as u8;
-                base.rgba[k + 1] = (copa[1] as f32 * fator) as u8;
-                base.rgba[k + 2] = (copa[2] as f32 * fator) as u8;
+                let fator = if di == 0 && dj == 0 {
+                    1.0
+                } else if borda {
+                    0.55 + 0.25 * bloco
+                } else {
+                    0.68 + 0.55 * bloco + 0.22 * grao
+                };
+                base.rgba[k] = (copa[0] as f32 * fator).min(255.0) as u8;
+                base.rgba[k + 1] = (copa[1] as f32 * fator).min(255.0) as u8;
+                base.rgba[k + 2] = (copa[2] as f32 * fator).min(255.0) as u8;
                 base.rgba[k + 3] = 255;
             }
         }

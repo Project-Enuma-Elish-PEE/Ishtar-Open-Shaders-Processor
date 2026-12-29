@@ -695,6 +695,42 @@ relogio acelerado nao cresce a memoria a sessao inteira. Smoke
 confere acerto dentro do balde, ceu novo com estado avancado
 1 h simulada e o teto com 200 pedidos.
 
+## Texturas de material 0.12.0
+
+Pedido de Mateus em 2026-12-29: faltavam texturas, grama,
+arvores, pedra e demais superficies. Material procedural no
+Fortran, nove superficies: grama, terra, areia, pedra, rocha,
+neve, tronco, copa e folha. Cada uma com cor e normal, tile
+periodico fechando nas bordas, tres escalas de ruido com
+deformacao de dominio contra gradificacao, padrao proprio
+(fios de grama, torroes, ondulacao de areia, placas e
+rachaduras de pedra, estratos de rocha, cristais de neve,
+casca vertical, aglomerados de copa, nervura de folha) e cor
+forte clara declarada para a Haruna. Normal derivada do campo
+de altura do material, unitaria, conferida no smoke.
+
+Terreno dos campos do Enki deixou de ser cor chapada por
+bioma: pesos suaves por altitude, inclinacao, temperatura e
+umidade escolhem os dois materiais dominantes entre grama,
+terra, areia, pedra, rocha e neve, amostrados nas coordenadas
+do mundo em metros, tile de 24 m, com LOD de longe misturando
+para a cor media do material quando a celula cresce, sem ruido
+de mapa em grade 8100. Gradiente do detalhe perturba a normal
+da iluminacao. Marcador de arvore 2D virou copa texturizada
+com aglomerados, grao, borda irregular e tronco curto, centro
+mantendo a cor da especie.
+
+CLI: `ishtar material --material grama --seed 7 --lado 512
+--escala 8 --out amostras/materiais`, ou `--material todos`.
+Amostras olhadas em `amostras/materiais`, cor e normal dos
+nove. API Rust: `Material`, `gerar_material`,
+`definir_nucleos` e `nucleos_atual`, limite de OpenMP para
+quem escolhe fracao de nucleos no EET.
+
+Validacao: tile periodico exato no campo Fortran, cor e
+altura em faixa, normal unitaria, variancia por material,
+determinismo e limite de nucleos 1 e 2 no smoke.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.

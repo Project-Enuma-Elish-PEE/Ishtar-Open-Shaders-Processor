@@ -65,6 +65,8 @@ module ishtar_nucleo
   public :: exposicao_alvo, tom_exposicao, k_exposicao_atual
   public :: definir_astronomia, limpar_astronomia, astronomia_ativa
   public :: estado_astronomia, cache_panorama_astros
+  public :: material_campo, gerar_material
+  public :: definir_nucleos, nucleos_atual
   public :: N_GENEROS
   public :: dp
 
@@ -234,6 +236,20 @@ module ishtar_nucleo
   real(dp), parameter :: AGUA_LADO_M = 64.0_dp
   real(dp), parameter :: AGUA_PROF_M = 20.0_dp
   integer, parameter, public :: N_ONDAS = 20
+  ! Materiais procedurais, pedido de Mateus em 2026-12-29. A ordem
+  ! e contrato com o Rust: grama, terra, areia, pedra, rocha, neve,
+  ! tronco, copa e folha. Cor forte e escolha artistica declarada
+  ! para a Haruna, sobre campo de altura e normal derivados.
+  integer, parameter, public :: MAT_GRAMA = 1
+  integer, parameter, public :: MAT_TERRA = 2
+  integer, parameter, public :: MAT_AREIA = 3
+  integer, parameter, public :: MAT_PEDRA = 4
+  integer, parameter, public :: MAT_ROCHA = 5
+  integer, parameter, public :: MAT_NEVE = 6
+  integer, parameter, public :: MAT_TRONCO = 7
+  integer, parameter, public :: MAT_COPA = 8
+  integer, parameter, public :: MAT_FOLHA = 9
+  integer, save :: nucleos_omp = 0
 
 contains
 
@@ -324,6 +340,252 @@ contains
     tt = limitar(t)
     r = r + (r2 - r) * tt; g = g + (g2 - g) * tt; b = b + (b2 - b) * tt
   end subroutine misturar
+
+  pure function faixa(x, a, b) result(v)
+    real(dp), intent(in) :: x, a, b
+    real(dp) :: v, t
+    t = limitar((x - a) / max(1.0e-12_dp, b - a))
+    v = t * t * (3.0_dp - 2.0_dp * t)
+  end function faixa
+
+  ! Voronoi periodico no tile: devolve distancia ao centro mais
+  ! perto, ao segundo e um hash estavel da celula vencedora. A
+  ! diferenca das distancias e a rachadura entre placas, torroes
+  ! e aglomerados de copa, sem grade reta visivel porque o centro
+  ! de cada celula e sorteado por hash.
+  pure subroutine voronoi_tile(u, v, nx, ny, semente, canal, d1, d2, id)
+    real(dp), intent(in) :: u, v
+    integer, intent(in) :: nx, ny
+    integer(c_int64_t), intent(in) :: semente, canal
+    real(dp), intent(out) :: d1, d2, id
+    real(dp) :: px, py, cx, cy, dx, dy, dist, jx, jy
+    integer :: ix, iy, ox, oy, mx, my
+    px = u * real(nx, dp); py = v * real(ny, dp)
+    ix = floor(px); iy = floor(py)
+    d1 = 1.0e9_dp; d2 = 1.0e9_dp; id = 0.0_dp
+    do oy = -1, 1
+      do ox = -1, 1
+        mx = modulo(ix + ox, nx); my = modulo(iy + oy, ny)
+        jx = hash2(int(mx, c_int64_t), int(my, c_int64_t), semente, canal)
+        jy = hash2(int(mx, c_int64_t), int(my, c_int64_t), semente, canal + 1_c_int64_t)
+        cx = real(ix + ox, dp) + 0.12_dp + 0.76_dp * jx
+        cy = real(iy + oy, dp) + 0.12_dp + 0.76_dp * jy
+        dx = (px - cx) / real(nx, dp)
+        dy = (py - cy) / real(ny, dp)
+        dist = sqrt(dx * dx + dy * dy)
+        if (dist < d1) then
+          d2 = d1; d1 = dist
+          id = hash2(int(mx, c_int64_t), int(my, c_int64_t), semente, canal + 2_c_int64_t)
+        else if (dist < d2) then
+          d2 = dist
+        end if
+      end do
+    end do
+  end subroutine voronoi_tile
+
+  ! Campo de um material no tile unitario periodico. Devolve cor
+  ! forte declarada, altura relativa e gradiente dessa altura em
+  ! relacao a u e v. Tres escalas de ruido com deformacao de
+  ! dominio quebram alinhamento e gradificacao: mancha grande,
+  ! estrutura media e grao fino, mais o padrao proprio de cada
+  ! material. Tudo periodico em u e v, o tile fecha nas bordas.
+  pure subroutine material_campo(material, u, v, semente, fino, &
+                                 r, g, b, altura, dhdu, dhdv)
+    integer, intent(in) :: material
+    real(dp), intent(in) :: u, v, fino
+    integer(c_int64_t), intent(in) :: semente
+    real(dp), intent(out) :: r, g, b, altura, dhdu, dhdv
+    real(dp) :: macro, meso, micro, lixo1, lixo2
+    real(dp) :: dmacro_u, dmacro_v, dmeso_u, dmeso_v
+    real(dp) :: uu, vv, deform, padrao, rachadura, d1, d2, id
+    real(dp) :: brilho, t
+    integer(c_int64_t) :: canal
+    canal = int(material * 101, c_int64_t)
+    call fbm_grad(u, v, 4_c_int64_t, semente, canal + 11_c_int64_t, 4, &
+                  macro, dmacro_u, dmacro_v)
+    deform = 0.10_dp * (macro - 0.5_dp)
+    uu = u + deform
+    vv = v + 0.10_dp * (fbm_simples(u, v, semente, canal + 13_c_int64_t) - 0.5_dp)
+    call fbm_grad(uu, vv, 16_c_int64_t, semente, canal + 17_c_int64_t, 4, &
+                  meso, dmeso_u, dmeso_v)
+    call ruido_grad(uu * 128.0_dp, vv * 128.0_dp, 128_c_int64_t, semente, &
+                    canal + 19_c_int64_t, micro, lixo1, lixo2)
+    micro = 0.5_dp + (micro - 0.5_dp) * limitar(fino)
+    padrao = meso
+    rachadura = 0.0_dp
+    altura = 0.55_dp * meso + 0.45_dp * micro
+    select case (material)
+    case (MAT_GRAMA)
+      ! Fios inclinados pelo vento da mancha, tufos claros e
+      ! manchas de terra onde o meso abre.
+      padrao = 0.5_dp + 0.5_dp * sin(2.0_dp * PI * &
+               (52.0_dp * uu + 11.0_dp * vv + 3.0_dp * macro))
+      r = 0.10_dp; g = 0.48_dp; b = 0.14_dp
+      call misturar(r, g, b, 0.42_dp, 0.78_dp, 0.20_dp, macro)
+      call misturar(r, g, b, 0.68_dp, 0.92_dp, 0.30_dp, &
+                    faixa(padrao, 0.62_dp, 0.95_dp) * 0.28_dp)
+      call misturar(r, g, b, 0.45_dp, 0.32_dp, 0.16_dp, &
+                    faixa(meso, 0.72_dp, 0.92_dp) * 0.45_dp)
+      altura = 0.35_dp + 0.45_dp * padrao + 0.20_dp * micro
+    case (MAT_TERRA)
+      call voronoi_tile(uu, vv, 14, 14, semente, canal + 23_c_int64_t, d1, d2, id)
+      rachadura = 1.0_dp - faixa(d2 - d1, 0.0_dp, 0.018_dp)
+      r = 0.38_dp; g = 0.24_dp; b = 0.13_dp
+      call misturar(r, g, b, 0.62_dp, 0.42_dp, 0.24_dp, macro)
+      call misturar(r, g, b, 0.25_dp, 0.16_dp, 0.10_dp, rachadura * 0.7_dp)
+      call misturar(r, g, b, 0.78_dp, 0.62_dp, 0.42_dp, &
+                    faixa(micro, 0.78_dp, 0.96_dp) * 0.5_dp)
+      altura = 0.25_dp + 0.55_dp * id + 0.20_dp * micro - 0.25_dp * rachadura
+    case (MAT_AREIA)
+      padrao = 0.5_dp + 0.5_dp * sin(2.0_dp * PI * &
+               (9.0_dp * vv + 1.6_dp * macro + 0.7_dp * meso))
+      r = 0.92_dp; g = 0.74_dp; b = 0.42_dp
+      call misturar(r, g, b, 1.0_dp, 0.88_dp, 0.58_dp, padrao * 0.55_dp)
+      call misturar(r, g, b, 0.72_dp, 0.52_dp, 0.30_dp, &
+                    faixa(micro, 0.80_dp, 0.98_dp) * 0.35_dp)
+      altura = 0.30_dp + 0.55_dp * padrao + 0.15_dp * micro
+    case (MAT_PEDRA)
+      call voronoi_tile(uu, vv, 9, 9, semente, canal + 29_c_int64_t, d1, d2, id)
+      rachadura = 1.0_dp - faixa(d2 - d1, 0.0_dp, 0.014_dp)
+      r = 0.42_dp; g = 0.46_dp; b = 0.52_dp
+      call misturar(r, g, b, 0.66_dp, 0.70_dp, 0.74_dp, id)
+      call misturar(r, g, b, 0.18_dp, 0.20_dp, 0.24_dp, rachadura * 0.8_dp)
+      call misturar(r, g, b, 0.30_dp, 0.62_dp, 0.30_dp, &
+                    faixa(macro, 0.68_dp, 0.90_dp) * 0.35_dp)
+      altura = 0.20_dp + 0.65_dp * id + 0.15_dp * micro - 0.35_dp * rachadura
+    case (MAT_ROCHA)
+      call voronoi_tile(uu, vv, 7, 11, semente, canal + 31_c_int64_t, d1, d2, id)
+      rachadura = 1.0_dp - faixa(d2 - d1, 0.0_dp, 0.012_dp)
+      padrao = 0.5_dp + 0.5_dp * sin(2.0_dp * PI * &
+               (13.0_dp * vv + 2.4_dp * macro))
+      r = 0.40_dp; g = 0.34_dp; b = 0.30_dp
+      call misturar(r, g, b, 0.68_dp, 0.56_dp, 0.44_dp, padrao * 0.6_dp)
+      call misturar(r, g, b, 0.52_dp, 0.56_dp, 0.62_dp, macro * 0.45_dp)
+      call misturar(r, g, b, 0.16_dp, 0.14_dp, 0.13_dp, rachadura * 0.75_dp)
+      altura = 0.15_dp + 0.45_dp * padrao + 0.30_dp * id &
+               + 0.10_dp * micro - 0.30_dp * rachadura
+    case (MAT_NEVE)
+      padrao = faixa(micro, 0.93_dp, 0.995_dp)
+      r = 0.88_dp; g = 0.94_dp; b = 1.0_dp
+      call misturar(r, g, b, 0.62_dp, 0.80_dp, 0.98_dp, &
+                    faixa(meso, 0.55_dp, 0.90_dp) * 0.45_dp)
+      call misturar(r, g, b, 1.0_dp, 1.0_dp, 1.0_dp, padrao)
+      altura = 0.45_dp + 0.40_dp * macro + 0.15_dp * meso
+    case (MAT_TRONCO)
+      padrao = 0.5_dp + 0.5_dp * sin(2.0_dp * PI * &
+               (26.0_dp * uu + 3.0_dp * macro + 1.2_dp * meso))
+      rachadura = faixa(padrao, 0.78_dp, 0.97_dp)
+      r = 0.36_dp; g = 0.22_dp; b = 0.13_dp
+      call misturar(r, g, b, 0.58_dp, 0.38_dp, 0.22_dp, meso)
+      call misturar(r, g, b, 0.18_dp, 0.11_dp, 0.07_dp, rachadura * 0.8_dp)
+      call misturar(r, g, b, 0.28_dp, 0.55_dp, 0.26_dp, &
+                    faixa(macro, 0.70_dp, 0.92_dp) * 0.40_dp)
+      altura = 0.25_dp + 0.60_dp * padrao + 0.15_dp * micro
+    case (MAT_COPA)
+      call voronoi_tile(uu, vv, 22, 22, semente, canal + 37_c_int64_t, d1, d2, id)
+      rachadura = 1.0_dp - faixa(d2 - d1, 0.0_dp, 0.020_dp)
+      r = 0.08_dp; g = 0.42_dp; b = 0.16_dp
+      call misturar(r, g, b, 0.30_dp, 0.72_dp, 0.24_dp, id)
+      call misturar(r, g, b, 0.62_dp, 0.92_dp, 0.34_dp, &
+                    faixa(micro, 0.68_dp, 0.96_dp) * 0.55_dp)
+      call misturar(r, g, b, 0.05_dp, 0.24_dp, 0.12_dp, rachadura * 0.38_dp)
+      altura = 0.20_dp + 0.60_dp * id + 0.20_dp * micro - 0.20_dp * rachadura
+    case default
+      ! Folha: celulas alongadas com nervura no centro e borda
+      ! escura, verde forte com amarelo na ponta sorteada.
+      call voronoi_tile(uu, vv, 11, 20, semente, canal + 41_c_int64_t, d1, d2, id)
+      rachadura = 1.0_dp - faixa(d2 - d1, 0.0_dp, 0.016_dp)
+      t = faixa(d1, 0.0_dp, 0.035_dp)
+      r = 0.14_dp; g = 0.62_dp; b = 0.20_dp
+      call misturar(r, g, b, 0.48_dp, 0.88_dp, 0.26_dp, id)
+      call misturar(r, g, b, 0.82_dp, 0.96_dp, 0.42_dp, (1.0_dp - t) * 0.55_dp)
+      call misturar(r, g, b, 0.07_dp, 0.34_dp, 0.14_dp, rachadura * 0.7_dp)
+      altura = 0.30_dp + 0.45_dp * (1.0_dp - t) + 0.25_dp * micro
+    end select
+    brilho = 0.82_dp + 0.36_dp * micro
+    r = limitar(r * brilho); g = limitar(g * brilho); b = limitar(b * brilho)
+    altura = limitar(altura)
+    ! Gradiente derivado das escalas do campo: macro e meso com
+    ! derivada analitica do fbm, padrao entra pela altura media.
+    dhdu = 0.45_dp * dmeso_u + 0.20_dp * dmacro_u
+    dhdv = 0.45_dp * dmeso_v + 0.20_dp * dmacro_v
+  end subroutine material_campo
+
+  pure function fbm_simples(u, v, semente, canal) result(valor)
+    real(dp), intent(in) :: u, v
+    integer(c_int64_t), intent(in) :: semente, canal
+    real(dp) :: valor, lixo1, lixo2
+    call fbm_grad(u, v, 4_c_int64_t, semente, canal, 3, valor, lixo1, lixo2)
+  end function fbm_simples
+
+  ! Textura de material com cor e normal, tile fechando nas
+  ! bordas. escala_m e o lado fisico do tile: normal sai do
+  ! gradiente da altura convertido para metros.
+  subroutine gerar_material(material, semente, largura, altura_px, &
+                            escala_m, saida_cor, saida_normal, status)
+    integer(c_int), intent(in) :: material, largura, altura_px
+    integer(c_int64_t), intent(in) :: semente
+    real(c_float), intent(in) :: escala_m
+    type(c_ptr), intent(in) :: saida_cor, saida_normal
+    integer(c_int), intent(out) :: status
+    integer(1), pointer :: pc(:), pn(:)
+    integer :: x, y, idx
+    real(dp) :: u, v, r, g, b, alt, dhdu, dhdv, nx, ny, nz, inv, forca
+    status = 0_c_int
+    if (material < 1_c_int .or. material > 9_c_int .or. &
+        largura <= 0_c_int .or. altura_px <= 0_c_int .or. &
+        escala_m <= 0.0_c_float) then
+      status = 1_c_int; return
+    end if
+    call c_f_pointer(saida_cor, pc, &
+      [int(largura, c_int64_t) * int(altura_px, c_int64_t) * 4_c_int64_t])
+    call c_f_pointer(saida_normal, pn, &
+      [int(largura, c_int64_t) * int(altura_px, c_int64_t) * 4_c_int64_t])
+    forca = 0.35_dp / max(0.25_dp, real(escala_m, dp))
+    !$omp parallel do schedule(static) collapse(2) &
+    !$omp& private(x, y, idx, u, v, r, g, b, alt, dhdu, dhdv, nx, ny, nz, inv) &
+    !$omp& if(int(largura, c_int64_t) * int(altura_px, c_int64_t) > 16384_c_int64_t)
+    do y = 0, altura_px - 1
+      do x = 0, largura - 1
+        u = (real(x, dp) + 0.5_dp) / real(largura, dp)
+        v = (real(y, dp) + 0.5_dp) / real(altura_px, dp)
+        call material_campo(int(material), u, v, semente, 1.0_dp, &
+                            r, g, b, alt, dhdu, dhdv)
+        idx = (y * largura + x) * 4
+        pc(idx + 1) = int(limitar(r) * 255.0_dp, 1)
+        pc(idx + 2) = int(limitar(g) * 255.0_dp, 1)
+        pc(idx + 3) = int(limitar(b) * 255.0_dp, 1)
+        pc(idx + 4) = int(-1, 1)
+        nx = -dhdu * forca; ny = -dhdv * forca; nz = 1.0_dp
+        inv = 1.0_dp / sqrt(nx * nx + ny * ny + nz * nz)
+        pn(idx + 1) = int((nx * inv * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
+        pn(idx + 2) = int((ny * inv * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
+        pn(idx + 3) = int((nz * inv * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
+        pn(idx + 4) = int(-1, 1)
+      end do
+    end do
+    !$omp end parallel do
+  end subroutine gerar_material
+
+  ! Limite de nucleos do OpenMP: quem chama escolhe fracao ou
+  ! numero absoluto e o nucleo aplica em todos os lacos paralelos
+  ! de geracao, ceu, sombra, fluxo e material. GPU e processo
+  ! externo nao sao limitados por aqui, declarado no EET.
+  subroutine definir_nucleos(n, aplicado)
+    use omp_lib, only: omp_set_num_threads, omp_get_max_threads
+    integer, intent(in) :: n
+    integer, intent(out) :: aplicado
+    nucleos_omp = max(1, n)
+    call omp_set_num_threads(nucleos_omp)
+    aplicado = omp_get_max_threads()
+    nucleos_omp = aplicado
+  end subroutine definir_nucleos
+
+  function nucleos_atual() result(n)
+    use omp_lib, only: omp_get_max_threads
+    integer :: n
+    n = omp_get_max_threads()
+  end function nucleos_atual
 
   ! Campo de altura do tipo com gradiente analitico.
   ! Modelagem suave h = s(f) com s a quintica, derivada pela cadeia.
@@ -2983,7 +3245,7 @@ contains
     integer :: i, j, i0, i1, j0, j1, idx
     real(dp) :: celula, h, agua_nivel, rio, temperatura, umidade
     real(dp) :: dhdx, dhdy, incl, r, g, b, lx, ly, lz, nx, ny, nz, inv, ndotl, escala
-    real(dp) :: ambiente, direta
+    real(dp) :: ambiente, direta, detx, dety
     logical :: tem_mask
 
     status = 0_c_int
@@ -3021,7 +3283,7 @@ contains
     !$omp parallel do schedule(static) collapse(2) &
     !$omp& private(i, j, i0, i1, j0, j1, idx, h, agua_nivel, rio, temperatura, &
     !$omp& umidade, dhdx, dhdy, incl, r, g, b, nx, ny, nz, inv, ndotl, escala, &
-    !$omp& ambiente, direta) &
+    !$omp& ambiente, direta, detx, dety) &
     !$omp& if(int(n, c_int64_t) * int(n, c_int64_t) > 16384_c_int64_t)
     do j = 0, n - 1
       do i = 0, n - 1
@@ -3041,7 +3303,10 @@ contains
           dhdy = (real(fh(j1 * n + i + 1), dp) - real(fh(j0 * n + i + 1), dp)) / &
                  (real(j1 - j0, dp) * celula)
           incl = sqrt(dhdx * dhdx + dhdy * dhdy)
-          call cor_campos(h, agua_nivel, mar_m, rio, temperatura, umidade, incl, r, g, b)
+          call cor_campos(h, agua_nivel, mar_m, rio, temperatura, umidade, incl, &
+                          real(i, dp) * celula, real(j, dp) * celula, celula, &
+                          r, g, b, detx, dety)
+          dhdx = dhdx + detx; dhdy = dhdy + dety
           if (iluminar /= 0_c_int) then
             inv = 1.0_dp / sqrt(dhdx * dhdx + dhdy * dhdy + 1.0_dp)
             nx = -dhdx * inv; ny = -dhdy * inv; nz = inv
@@ -3094,6 +3359,7 @@ contains
     real(dp) :: celula, h, agua_nivel, rio, temperatura, umidade
     real(dp) :: dhdx, dhdy, incl, r, g, b, nx, ny, nz, inv
     real(dp) :: ambiente, lz_max, direta(3), lx, ly, lz, ndotl, peso
+    real(dp) :: detx, dety
     status = 0_c_int
     if (n <= 1 .or. n_sois < 1 .or. n_sois > ASTRO_MAX_SOIS) then
       status = 1_c_int; return
@@ -3128,7 +3394,7 @@ contains
     !$omp parallel do schedule(static) collapse(2) &
     !$omp& private(i, j, i0, i1, j0, j1, idx, k, h, agua_nivel, rio, &
     !$omp& temperatura, umidade, dhdx, dhdy, incl, r, g, b, nx, ny, nz, &
-    !$omp& inv, direta, lx, ly, lz, ndotl, peso) &
+    !$omp& inv, direta, lx, ly, lz, ndotl, peso, detx, dety) &
     !$omp& if(int(n, c_int64_t) * int(n, c_int64_t) > 16384_c_int64_t)
     do j = 0, n - 1
       do i = 0, n - 1
@@ -3148,7 +3414,10 @@ contains
           dhdy = (real(fh(j1 * n + i + 1), dp) - real(fh(j0 * n + i + 1), dp)) / &
                  (real(j1 - j0, dp) * celula)
           incl = sqrt(dhdx * dhdx + dhdy * dhdy)
-          call cor_campos(h, agua_nivel, mar_m, rio, temperatura, umidade, incl, r, g, b)
+          call cor_campos(h, agua_nivel, mar_m, rio, temperatura, umidade, incl, &
+                          real(i, dp) * celula, real(j, dp) * celula, celula, &
+                          r, g, b, detx, dety)
+          dhdx = dhdx + detx; dhdy = dhdy + dety
           inv = 1.0_dp / sqrt(dhdx * dhdx + dhdy * dhdy + 1.0_dp)
           nx = -dhdx * inv; ny = -dhdy * inv; nz = inv
           direta = 0.0_dp
@@ -3179,32 +3448,84 @@ contains
     deallocate(nivel, prof)
   end subroutine gerar_campos_sois
 
-  pure subroutine cor_campos(h, agua_nivel, mar_m, rio, temperatura, umidade, incl, r, g, b)
-    real(dp), intent(in) :: h, agua_nivel, mar_m, rio, temperatura, umidade, incl
-    real(dp), intent(out) :: r, g, b
-    real(dp) :: profundidade, altitude
+  ! Cor do terreno com textura de material: pesos suaves por
+  ! altitude, inclinacao, temperatura e umidade escolhem os dois
+  ! materiais dominantes entre grama, terra, areia, pedra, rocha
+  ! e neve, amostrados nas coordenadas do mundo em metros. O
+  ! detalhe fino some com a celula grande, LOD declarado contra
+  ! aliasing em mundo de grade 8100 visto de longe. Devolve o
+  ! gradiente do detalhe para perturbar a normal da iluminacao.
+  pure subroutine cor_campos(h, agua_nivel, mar_m, rio, temperatura, &
+                             umidade, incl, x_m, y_m, celula_m, &
+                             r, g, b, detx, dety)
+    real(dp), intent(in) :: h, agua_nivel, mar_m, rio, temperatura
+    real(dp), intent(in) :: umidade, incl, x_m, y_m, celula_m
+    real(dp), intent(out) :: r, g, b, detx, dety
+    real(dp) :: profundidade, altitude, pesos(6), soma, fino
+    real(dp) :: r1, g1, b1, a1, gx1, gy1, r2, g2, b2, a2, gx2, gy2
+    real(dp) :: u, v, t
+    integer :: m, m1, m2
     profundidade = agua_nivel - h
     altitude = h - mar_m
+    detx = 0.0_dp; dety = 0.0_dp
     if (profundidade > 0.05_dp .or. altitude < 0.0_dp) then
-      ! Agua por profundidade: raso claro, fundo escuro.
       r = 0.04_dp; g = 0.22_dp; b = 0.42_dp
       call misturar(r, g, b, 0.25_dp, 0.55_dp, 0.62_dp, &
                     exp(-max(0.0_dp, profundidade) * 0.08_dp))
-    else if (altitude < 2.0_dp) then
-      r = 0.85_dp; g = 0.76_dp; b = 0.52_dp
-    else if (temperatura < 0.18_dp .or. altitude > 1800.0_dp) then
-      r = 0.93_dp; g = 0.95_dp; b = 0.98_dp
-    else if (incl > 0.9_dp) then
-      r = 0.42_dp; g = 0.38_dp; b = 0.35_dp
-    else if (umidade < 0.25_dp .and. temperatura > 0.55_dp) then
-      r = 0.78_dp; g = 0.64_dp; b = 0.38_dp
-    else
-      r = 0.24_dp; g = 0.52_dp; b = 0.22_dp
-      call misturar(r, g, b, 0.07_dp, 0.30_dp, 0.13_dp, umidade)
-      call misturar(r, g, b, 0.45_dp, 0.42_dp, 0.38_dp, &
-                    min(1.0_dp, max(0.0_dp, (altitude - 700.0_dp) / 1100.0_dp)))
+      return
     end if
-    if (rio > 0.15_dp .and. profundidade <= 0.05_dp) then
+    pesos = 0.0_dp
+    pesos(MAT_GRAMA) = 0.55_dp + 1.2_dp * umidade &
+      * (1.0_dp - faixa(incl, 0.35_dp, 0.85_dp)) &
+      * (1.0_dp - faixa(altitude, 900.0_dp, 1700.0_dp))
+    pesos(MAT_TERRA) = 0.05_dp + faixa(0.45_dp - umidade, 0.0_dp, 0.45_dp) &
+      + 0.35_dp * faixa(incl, 0.25_dp, 0.70_dp)
+    pesos(MAT_AREIA) = 1.6_dp * (1.0_dp - faixa(altitude, 1.0_dp, 9.0_dp)) &
+      + 0.8_dp * faixa(temperatura - 0.62_dp, 0.0_dp, 0.30_dp) &
+      * faixa(0.35_dp - umidade, 0.0_dp, 0.35_dp)
+    pesos(MAT_PEDRA) = 0.9_dp * faixa(incl, 0.45_dp, 1.00_dp) &
+      + 0.45_dp * faixa(altitude, 650.0_dp, 1400.0_dp)
+    pesos(MAT_ROCHA) = 1.5_dp * faixa(incl, 0.75_dp, 1.45_dp) &
+      + 0.35_dp * faixa(altitude, 1200.0_dp, 2100.0_dp)
+    pesos(MAT_NEVE) = 1.8_dp * faixa(0.24_dp - temperatura, 0.0_dp, 0.24_dp) &
+      + 1.7_dp * faixa(altitude, 1500.0_dp, 2300.0_dp)
+    m1 = 1; m2 = 2
+    do m = 1, 6
+      if (pesos(m) > pesos(m1)) then
+        m2 = m1; m1 = m
+      else if (m /= m1 .and. pesos(m) > pesos(m2)) then
+        m2 = m
+      end if
+    end do
+    soma = pesos(m1) + pesos(m2)
+    t = pesos(m2) / max(1.0e-9_dp, soma)
+    fino = limitar(7.0_dp / max(1.0_dp, celula_m))
+    fino = 0.15_dp + 0.85_dp * fino
+    u = x_m / 24.0_dp; v = y_m / 24.0_dp
+    call material_campo(m1, u, v, 29_c_int64_t, fino, r1, g1, b1, a1, gx1, gy1)
+    call material_campo(m2, u, v, 29_c_int64_t, fino, r2, g2, b2, a2, gx2, gy2)
+    r = r1 * (1.0_dp - t) + r2 * t
+    g = g1 * (1.0_dp - t) + g2 * t
+    b = b1 * (1.0_dp - t) + b2 * t
+    ! LOD de longe: celula grande mistura a textura para a cor
+    ! media do material, sem ruido de mapa nem aliasing.
+    block
+      real(dp) :: contraste, mr, mg, mb
+      real(dp), parameter :: medias(3, 6) = reshape([ &
+        0.28_dp, 0.62_dp, 0.20_dp, 0.50_dp, 0.34_dp, 0.20_dp, &
+        0.94_dp, 0.78_dp, 0.48_dp, 0.55_dp, 0.58_dp, 0.62_dp, &
+        0.54_dp, 0.46_dp, 0.40_dp, 0.92_dp, 0.96_dp, 1.0_dp], [3, 6])
+      contraste = 0.30_dp + 0.70_dp * limitar(9.0_dp / max(1.0_dp, celula_m))
+      mr = medias(1, m1) * (1.0_dp - t) + medias(1, m2) * t
+      mg = medias(2, m1) * (1.0_dp - t) + medias(2, m2) * t
+      mb = medias(3, m1) * (1.0_dp - t) + medias(3, m2) * t
+      r = mr + (r - mr) * contraste
+      g = mg + (g - mg) * contraste
+      b = mb + (b - mb) * contraste
+    end block
+    detx = (gx1 * (1.0_dp - t) + gx2 * t) * 0.30_dp / 24.0_dp * fino
+    dety = (gy1 * (1.0_dp - t) + gy2 * t) * 0.30_dp / 24.0_dp * fino
+    if (rio > 0.15_dp) then
       call misturar(r, g, b, 0.15_dp, 0.42_dp, 0.58_dp, min(0.85_dp, rio))
     end if
   end subroutine cor_campos
@@ -4368,3 +4689,38 @@ function ishtar_astronomia_cache(acertos, faltas) &
   fa = int(a, c_int); ff = int(f, c_int)
   status = 0_c_int
 end function ishtar_astronomia_cache
+
+! Textura de material: cor e normal RGBA8, tile periodico.
+function ishtar_gerar_material(material, semente, largura, altura_px, &
+                               escala_m, saida_cor, saida_normal) &
+    bind(C, name="ishtar_gerar_material") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_float, c_ptr
+  use ishtar_nucleo, only: gerar_material
+  integer(c_int), value :: material, largura, altura_px
+  integer(c_int64_t), value :: semente
+  real(c_float), value :: escala_m
+  type(c_ptr), value :: saida_cor, saida_normal
+  integer(c_int) :: status
+  call gerar_material(material, semente, largura, altura_px, escala_m, &
+                      saida_cor, saida_normal, status)
+end function ishtar_gerar_material
+
+! Limite de nucleos OpenMP, devolve o aplicado.
+function ishtar_definir_nucleos(n) bind(C, name="ishtar_definir_nucleos") &
+    result(aplicado)
+  use, intrinsic :: iso_c_binding, only: c_int
+  use ishtar_nucleo, only: definir_nucleos
+  integer(c_int), value :: n
+  integer(c_int) :: aplicado
+  integer :: a
+  call definir_nucleos(int(n), a)
+  aplicado = int(a, c_int)
+end function ishtar_definir_nucleos
+
+function ishtar_nucleos_atual() bind(C, name="ishtar_nucleos_atual") &
+    result(n)
+  use, intrinsic :: iso_c_binding, only: c_int
+  use ishtar_nucleo, only: nucleos_atual
+  integer(c_int) :: n
+  n = int(nucleos_atual(), c_int)
+end function ishtar_nucleos_atual

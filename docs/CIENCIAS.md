@@ -654,3 +654,21 @@ zero devolvendo o ceu anterior exato com exposicao fixa e
 mesma semente, luar no zenite acima de zero contra zero
 sem lua. Custo de sombra medido no EET crescendo com o
 numero de sois, linear na faixa medida.
+
+## Material procedural
+
+Campo de material periodico no tile unitario: fbm com
+gradiente analitico em tres escalas, deformacao de dominio
+periodica, voronoi periodico com centro sorteado por hash
+para placas, torroes e aglomerados, e padrao senoidal com
+coeficiente inteiro para fios, ondulacao, estratos e casca,
+tudo fechando nas bordas por construcao. Cor forte e escolha
+artistica declarada, altura relativa em faixa e normal
+derivada do gradiente do campo convertido pela escala fisica
+do tile, normalizada. No terreno, pesos suaves por altitude,
+inclinacao, temperatura e umidade, dois materiais dominantes
+amostrados em coordenadas do mundo, LOD por tamanho de celula
+misturando para a cor media e gradiente do detalhe somado a
+normal da iluminacao. Limite de nucleos aplica
+`omp_set_num_threads` a todos os lacos paralelos do nucleo.
+Validado: tile exato, faixa, normal unitaria e nucleos.

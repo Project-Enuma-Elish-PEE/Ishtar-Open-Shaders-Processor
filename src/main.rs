@@ -2,7 +2,8 @@ use ishtar::{
     cache_panorama_astros, comprimir, cor_copa, descomprimir, desenhar_arvores,
     definir_astronomia, escrever_png, fnv1a64, gerar, gerar_campos, mapa_normal_agua,
     superficie_agua, versao_nucleo, Astronomia, CamposEnki, GeneroNuvem,
-    definir_tempo_atm, MarcaArvore, Mecanismo, Pedido, TempoAtmosferico, Tipo,
+    definir_nucleos, definir_tempo_atm, gerar_material, nucleos_atual,
+    MarcaArvore, Material, Mecanismo, Pedido, TempoAtmosferico, Tipo,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -664,6 +665,52 @@ fn comando_smoke() -> i32 {
         gerar(Pedido::novo(Tipo::Ceu, 1, 0, 64)).is_err(),
     );
 
+
+    // Materiais procedurais: tile, normal, variancia e nucleos.
+    {
+        let mut hashes = Vec::new();
+        for material in Material::todos() {
+            let m = gerar_material(material, 7, 256, 256, 8.0).unwrap();
+            let cores: std::collections::HashSet<&[u8]> =
+                m.cor.rgba.chunks_exact(4).collect();
+            // Borda esquerda contra direita e topo contra base:
+            // tile periodico fecha sem degrau grande.
+            let mut degrau = 0i32;
+            for y in 0..256usize {
+                for c in 0..3 {
+                    let a = m.cor.rgba[(y * 256) * 4 + c] as i32;
+                    let b = m.cor.rgba[(y * 256 + 255) * 4 + c] as i32;
+                    degrau = degrau.max((a - b).abs());
+                }
+            }
+            let normal_ok = m.normal.rgba.chunks_exact(4).all(|p| {
+                let n = [
+                    p[0] as f64 / 127.5 - 1.0,
+                    p[1] as f64 / 127.5 - 1.0,
+                    p[2] as f64 / 127.5 - 1.0,
+                ];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                (0.92..=1.08).contains(&l) && p[3] == 255
+            });
+            checar(
+                &format!(
+                    "material {} textura variada ({} cores), tile degrau {} e normal unitaria",
+                    material.nome(), cores.len(), degrau
+                ),
+                cores.len() > 500 && degrau < 90 && normal_ok,
+            );
+            hashes.push(fnv1a64(&m.cor.rgba));
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        checar("materiais distintos entre si", hashes.len() == 9);
+        let a = gerar_material(Material::Grama, 7, 128, 128, 8.0).unwrap();
+        let b = gerar_material(Material::Grama, 7, 128, 128, 8.0).unwrap();
+        checar("material mesma semente, mesmo buffer", a.cor.rgba == b.cor.rgba);
+        checar("definir nucleos 1 aplicado", definir_nucleos(1) == 1 && nucleos_atual() == 1);
+        checar("definir nucleos 2 aplicado", definir_nucleos(2) == 2 && nucleos_atual() == 2);
+    }
+
     if falhas == 0 {
         println!("smoke: tudo passou");
         0
@@ -918,6 +965,73 @@ fn comando_gerar(args: &[String]) -> i32 {
 
 /// Lista os geradores para a interface montar o combo, como o
 /// `enki species` monta o da aba Natureza: nome|descricao.
+
+/// Amostras de material: cor e normal de um material ou de
+/// todos, tile periodico pronto para repetir no terreno.
+fn comando_material(args: &[String]) -> i32 {
+    let mut nome = "todos".to_string();
+    let mut seed = 7i64;
+    let mut lado = 512u32;
+    let mut escala = 8.0f32;
+    let mut dir = PathBuf::from("amostras/materiais");
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "--material" => nome = v,
+            "--seed" => seed = v.parse().unwrap_or(7),
+            "--lado" => lado = v.parse().unwrap_or(512),
+            "--escala" => escala = v.parse().unwrap_or(8.0),
+            "--out" => dir = PathBuf::from(v),
+            outro => {
+                eprintln!("opcao desconhecida {outro}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("nao consegui criar {}: {e}", dir.display());
+        return 1;
+    }
+    let lista: Vec<Material> = if nome == "todos" {
+        Material::todos().to_vec()
+    } else {
+        match Material::de_nome(&nome) {
+            Some(m) => vec![m],
+            None => {
+                eprintln!("material desconhecido {nome}");
+                return 2;
+            }
+        }
+    };
+    for material in lista {
+        match gerar_material(material, seed, lado, lado, escala) {
+            Ok(m) => {
+                let cor = dir.join(format!("{}.png", material.nome()));
+                let normal = dir.join(format!("{}-normal.png", material.nome()));
+                if let Err(e) = escrever_png(&m.cor, &cor)
+                    .and_then(|_| escrever_png(&m.normal, &normal))
+                {
+                    eprintln!("falha escrevendo material: {e}");
+                    return 1;
+                }
+                println!(
+                    "material {} {}x{} escala {:.1} m geracao {:.2} ms hash {:016x} -> {} {}",
+                    material.nome(), lado, lado, escala,
+                    m.cor.tempo_geracao.as_secs_f64() * 1000.0,
+                    fnv1a64(&m.cor.rgba), cor.display(), normal.display()
+                );
+            }
+            Err(e) => {
+                eprintln!("falha gerando material: {e}");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
 fn comando_tipos() -> i32 {
     for (nome, desc) in [
         ("ceu", "Ceu: atmosfera esferica, ozonio e nuvem volumetrica por genero"),
@@ -1001,6 +1115,7 @@ fn main() {
         Some("astronomia") => comando_astronomia(&args[2..]),
         Some("astronomia-presets") => comando_astronomia_presets(),
         Some("gerar") => comando_gerar(&args[2..]),
+        Some("material") => comando_material(&args[2..]),
         Some("tipos") => comando_tipos(),
         Some("generos") => comando_generos(),
         Some("params") => comando_params(),
@@ -1008,7 +1123,7 @@ fn main() {
         Some("bench") => comando_bench(),
         _ => {
             eprintln!("uso: ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R] [--sol-azim R] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-t DIAS] [--astro-fase R] [--astro-lat R] [--out saida.png]");
-            eprintln!("     ishtar amostras [dir] | amostras-astronomia [dir] | astronomia [--preset nome] [--t DIAS] [--fase R] [--lat R] | astronomia-presets | tipos | generos | params | smoke | bench");
+            eprintln!("     ishtar amostras [dir] | amostras-astronomia [dir] | astronomia [--preset nome] [--t DIAS] [--fase R] [--lat R] | astronomia-presets | material [--material nome|todos] | tipos | generos | params | smoke | bench");
             2
         }
     };
