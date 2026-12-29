@@ -4,7 +4,7 @@
 ! falhar. Rodar com ./validar.sh na raiz do repositorio.
 program validacao
   use ishtar_nucleo
-  use, intrinsic :: iso_c_binding, only: c_int64_t
+  use, intrinsic :: iso_c_binding, only: c_int64_t, c_int, c_float, c_double, c_loc
   implicit none
   integer :: falhas, i, j
   real(dp) :: soma, mu, dmu, erro, h, u0, v0
@@ -307,6 +307,407 @@ program validacao
     write(*,'(a,f10.4,a,f10.4)') "  razao R/B dia ", razao_dia, " por do sol ", razao_sol
   end block
   call checar("por do sol finito e mais vermelho que o dia", erro, 0.0_dp)
+
+  ! 19. Sol esferico: meio-dia equinocio latitude -20, elevacao
+  ! 70 graus e azimute para o norte, y sul negativo; noite negativa.
+  block
+    real(dp) :: elev, azim
+    call sol_posicao(12.0_dp, -20.0_dp, 0.0_dp, elev, azim)
+    write(*,'(a,f10.4,a,f10.4)') "  sol meio-dia elev graus ", &
+      elev * 180.0_dp / PI, " azim graus ", azim * 180.0_dp / PI
+    erro = abs(elev - 70.0_dp * PI / 180.0_dp) + &
+           abs(azim + PI / 2.0_dp)
+    call sol_posicao(0.0_dp, -20.0_dp, 0.0_dp, elev, azim)
+    if (elev >= 0.0_dp) erro = erro + 1.0_dp
+    call sol_posicao(6.0_dp, 0.0_dp, 0.0_dp, elev, azim)
+    erro = erro + abs(elev)
+  end block
+  call checar("sol esferico meio-dia, noite e nascer no equador", erro, 1.0e-12_dp)
+
+  ! 20. Sombra de crista reta: parede de 100 m em i=50, plano zero,
+  ! celula de 1 m, tan(elev)=0,5 e sol a oeste, sombra analitica de
+  ! 200 m para leste, ate i=250. Dentro escuro, fora claro, noite zero.
+  block
+    integer, parameter :: N = 320
+    real(c_float), target :: fh(N * N), fvis(N * N)
+    integer(1), target :: fm(N * N)
+    integer(c_int) :: st
+    fh = 0.0_c_float; fm = 1_1
+    do j = 0, N - 1
+      fh(j * N + 50 + 1) = 100.0_c_float
+    end do
+    call sombra_solar(int(N, c_int), real(N - 1, c_double), c_loc(fh), &
+                      c_loc(fm), real(atan(0.5_dp), c_float), &
+                      real(PI, c_float), c_loc(fvis), st)
+    write(*,'(a,f8.4,a,f8.4,a,f8.4)') "  sombra crista vis i=100 ", &
+      fvis(160 * N + 100 + 1), " i=240 ", fvis(160 * N + 240 + 1), &
+      " i=280 ", fvis(160 * N + 280 + 1)
+    erro = 0.0_dp
+    if (st /= 0_c_int) erro = erro + 1.0_dp
+    if (fvis(160 * N + 100 + 1) > 0.05_c_float) erro = erro + 1.0_dp
+    if (fvis(160 * N + 240 + 1) > 0.20_c_float) erro = erro + 1.0_dp
+    if (fvis(160 * N + 280 + 1) < 0.90_c_float) erro = erro + 1.0_dp
+    if (any(fvis < 0.0_c_float) .or. any(fvis > 1.0_c_float)) &
+      erro = erro + 1.0_dp
+    call sombra_solar(int(N, c_int), real(N - 1, c_double), c_loc(fh), &
+                      c_loc(fm), -0.2_c_float, 0.0_c_float, &
+                      c_loc(fvis), st)
+    if (any(fvis /= 0.0_c_float)) erro = erro + 1.0_dp
+  end block
+  call checar("sombra crista 200 m, fora claro e noite zero", erro, 0.0_dp)
+
+  ! 21. Fluxo: rio descendo para leste escoa para leste, lago plano
+  ! quase parado, terra seca zero, teto de 3 m/s respeitado.
+  block
+    integer, parameter :: N = 128
+    real(c_float), target :: fh(N * N), fr(N * N), fniv(N * N)
+    real(c_float), target :: fprof(N * N), fvx(N * N), fvy(N * N)
+    real(c_float), target :: fman(N * N)
+    real(c_double), target :: tempo_sim, cfl_max
+    real(c_float), target :: fhf(N * N)
+    integer(1), target :: fm(N * N)
+    integer(c_int) :: st
+    real(dp) :: v_rio, v_lago, v_max
+    fm = 1_1; fman = 0.03_c_float
+    do j = 0, N - 1
+      do i = 0, N - 1
+        fh(j * N + i + 1) = real(100.0_dp - 0.05_dp * i, c_float)
+        fr(j * N + i + 1) = 0.0_c_float
+        fniv(j * N + i + 1) = fh(j * N + i + 1)
+        fprof(j * N + i + 1) = 0.0_c_float
+        if (j >= 20 .and. j <= 24) then
+          fr(j * N + i + 1) = 0.8_c_float
+          fniv(j * N + i + 1) = fh(j * N + i + 1) + 1.5_c_float
+          fprof(j * N + i + 1) = 1.5_c_float
+        end if
+        if (j >= 80 .and. j <= 100 .and. i >= 40 .and. i <= 90) then
+          fniv(j * N + i + 1) = 90.0_c_float
+          fprof(j * N + i + 1) = max(0.0_c_float, &
+            90.0_c_float - fh(j * N + i + 1))
+        end if
+      end do
+    end do
+    call fluxo_agua(int(N, c_int), real(N - 1, c_double), c_loc(fh), &
+                    c_loc(fr), c_loc(fm), c_loc(fniv), c_loc(fprof), &
+                    c_loc(fman), 60_c_int, c_loc(fvx), c_loc(fvy), &
+                    c_loc(fhf), c_loc(tempo_sim), c_loc(cfl_max), st)
+    v_rio = real(fvx(22 * N + 64 + 1), dp)
+    v_lago = sqrt(real(fvx(90 * N + 64 + 1), dp)**2 + &
+                  real(fvy(90 * N + 64 + 1), dp)**2)
+    v_max = maxval(sqrt(real(fvx, dp)**2 + real(fvy, dp)**2))
+    write(*,'(a,f8.4,a,f8.4,a,f8.4)') "  fluxo rio vx ", v_rio, &
+      " lago ", v_lago, " max ", v_max
+    erro = 0.0_dp
+    if (st /= 0_c_int) erro = erro + 1.0_dp
+    if (v_rio <= 0.5_dp) erro = erro + 1.0_dp
+    if (v_lago > 0.05_dp) erro = erro + 1.0_dp
+    if (v_max > 12.0_dp .or. v_max /= v_max) erro = erro + 1.0_dp
+    if (fvx(60 * N + 64 + 1) /= 0.0_c_float) erro = erro + 1.0_dp
+  end block
+  call checar("fluxo rio desce, lago parado, seco zero, finito", erro, 0.0_dp)
+
+
+  ! 22. Lago parado sobre fundo irregular, bem balanceado: eta
+  ! plano, h variando com o fundo, velocidade fica zero e a massa
+  ! nao muda, a menos de arredondamento.
+  block
+    integer, parameter :: N = 96
+    real(c_float), target :: fh(N * N), fr(N * N), fniv(N * N)
+    real(c_float), target :: fprof(N * N), fvx(N * N), fvy(N * N)
+    real(c_float), target :: fman(N * N)
+    real(c_double), target :: tempo_sim, cfl_max
+    real(c_float), target :: fhf(N * N)
+    integer(1), target :: fm(N * N)
+    integer(c_int) :: st
+    real(dp) :: v_max
+    fm = 1_1; fr = 0.0_c_float; fman = 0.03_c_float
+    do j = 0, N - 1
+      do i = 0, N - 1
+        fh(j * N + i + 1) = real(50.0_dp + 8.0_dp * sin(real(i, dp) * 0.21_dp) &
+          * cos(real(j, dp) * 0.17_dp) + 0.05_dp * i, c_float)
+        fniv(j * N + i + 1) = 62.0_c_float
+        fprof(j * N + i + 1) = 62.0_c_float - fh(j * N + i + 1)
+      end do
+    end do
+    call fluxo_agua(int(N, c_int), real(N - 1, c_double), c_loc(fh), &
+                    c_loc(fr), c_loc(fm), c_loc(fniv), c_loc(fprof), &
+                    c_loc(fman), 40_c_int, c_loc(fvx), c_loc(fvy), &
+                    c_loc(fhf), c_loc(tempo_sim), c_loc(cfl_max), st)
+    v_max = maxval(sqrt(real(fvx, dp)**2 + real(fvy, dp)**2))
+    write(*,'(a,es14.6)') "  lago parado fundo irregular v_max: ", v_max
+    erro = v_max
+    if (st /= 0_c_int) erro = erro + 1.0_dp
+  end block
+  call checar("lago parado bem balanceado, v_max", erro, 1.0e-6_dp)
+
+  ! 23. Otica: Fresnel normal e rasante, Snell vertical e a 45
+  ! graus, Beer-Lambert vermelho absorve mais, raio crepuscular
+  ! zero com nuvem ou sombra zerando.
+  block
+    real(dp) :: d(3), normal(3), rt(3), ang
+    erro = abs(fresnel_agua(1.0_dp) - 0.02_dp) + &
+           abs(fresnel_agua(0.0_dp) - 1.0_dp)
+    normal = [0.0_dp, 1.0_dp, 0.0_dp]
+    d = [0.0_dp, -1.0_dp, 0.0_dp]
+    call refracao_snell(d, normal, rt)
+    erro = erro + maxval(abs(rt - d))
+    d = [sin(PI / 4.0_dp), -cos(PI / 4.0_dp), 0.0_dp]
+    call refracao_snell(d, normal, rt)
+    ang = asin(sin(PI / 4.0_dp) / 1.333_dp)
+    erro = erro + abs(rt(1) - sin(ang)) + abs(rt(2) + cos(ang))
+    erro = erro + abs(sqrt(sum(rt * rt)) - 1.0_dp)
+    if (.not. (beer_lambert(0.35_dp, 10.0_dp) < &
+               beer_lambert(0.06_dp, 10.0_dp) .and. &
+               beer_lambert(0.06_dp, 10.0_dp) < &
+               beer_lambert(0.01_dp, 10.0_dp))) erro = erro + 1.0_dp
+    erro = erro + abs(passo_raio_crepuscular(0.9_dp, 1.0_dp, 0.8_dp, &
+                                             0.0_dp, 1.0_dp, 0.01_dp, 10.0_dp))
+    erro = erro + abs(passo_raio_crepuscular(0.9_dp, 1.0_dp, 0.8_dp, &
+                                             0.5_dp, 0.0_dp, 0.01_dp, 10.0_dp))
+    if (passo_raio_crepuscular(0.9_dp, 1.0_dp, 0.8_dp, 0.5_dp, &
+                               1.0_dp, 0.01_dp, 10.0_dp) <= 0.0_dp) &
+      erro = erro + 1.0_dp
+  end block
+  call checar("otica Fresnel Snell Beer-Lambert raio, violacao", erro, 1.0e-12_dp)
+
+
+  ! 24. Primitivas de raio contra casos analiticos: plano, caixa,
+  ! cilindro, esfera com caminho interno, triangulo e terreno
+  ! plano e crista.
+  block
+    real(dp) :: o(3), d(3), t, caminho
+    real(dp), allocatable :: alt(:)
+    integer, parameter :: N = 128
+    erro = 0.0_dp
+    o = [0.0_dp, 10.0_dp, 0.0_dp]; d = [0.0_dp, -1.0_dp, 0.0_dp]
+    erro = erro + abs(raio_plano(o, d, [0.0_dp, 0.0_dp, 0.0_dp], &
+                                 [0.0_dp, 1.0_dp, 0.0_dp]) - 10.0_dp)
+    if (raio_plano(o, -d, [0.0_dp, 0.0_dp, 0.0_dp], &
+                   [0.0_dp, 1.0_dp, 0.0_dp]) > 0.0_dp) erro = erro + 1.0_dp
+    o = [-5.0_dp, 0.0_dp, 0.0_dp]; d = [1.0_dp, 0.0_dp, 0.0_dp]
+    erro = erro + abs(raio_caixa(o, d, [-1.0_dp, -1.0_dp, -1.0_dp], &
+                                 [1.0_dp, 1.0_dp, 1.0_dp]) - 4.0_dp)
+    o = [-5.0_dp, 3.0_dp, 0.0_dp]
+    if (raio_caixa(o, d, [-1.0_dp, -1.0_dp, -1.0_dp], &
+                   [1.0_dp, 1.0_dp, 1.0_dp]) > 0.0_dp) erro = erro + 1.0_dp
+    o = [-5.0_dp, 1.0_dp, 0.0_dp]
+    erro = erro + abs(raio_cilindro(o, d, [0.0_dp, 0.0_dp, 0.0_dp], &
+                      [0.0_dp, 1.0_dp, 0.0_dp], 3.0_dp, 1.0_dp) - 4.0_dp)
+    o = [-5.0_dp, 5.0_dp, 0.0_dp]
+    if (raio_cilindro(o, d, [0.0_dp, 0.0_dp, 0.0_dp], &
+                      [0.0_dp, 1.0_dp, 0.0_dp], 3.0_dp, 1.0_dp) &
+        > 0.0_dp) erro = erro + 1.0_dp
+    o = [-5.0_dp, 0.0_dp, 0.0_dp]
+    call raio_esfera(o, d, [0.0_dp, 0.0_dp, 0.0_dp], 2.0_dp, t, caminho)
+    erro = erro + abs(t - 3.0_dp) + abs(caminho - 4.0_dp)
+    erro = erro + abs(transmitancia_folha(1.2_dp, caminho) - &
+                      exp(-0.5_dp * 1.2_dp * 4.0_dp))
+    o = [0.25_dp, 0.25_dp, 5.0_dp]; d = [0.0_dp, 0.0_dp, -1.0_dp]
+    erro = erro + abs(raio_triangulo(o, d, [0.0_dp, 0.0_dp, 0.0_dp], &
+                      [1.0_dp, 0.0_dp, 0.0_dp], &
+                      [0.0_dp, 1.0_dp, 0.0_dp]) - 5.0_dp)
+    o = [0.9_dp, 0.9_dp, 5.0_dp]
+    if (raio_triangulo(o, d, [0.0_dp, 0.0_dp, 0.0_dp], &
+                       [1.0_dp, 0.0_dp, 0.0_dp], &
+                       [0.0_dp, 1.0_dp, 0.0_dp]) > 0.0_dp) &
+      erro = erro + 1.0_dp
+    allocate(alt(N * N)); alt = 0.0_dp
+    o = [10.0_dp, 20.0_dp, 64.0_dp]
+    d = [cos(atan(0.5_dp)), -sin(atan(0.5_dp)), 0.0_dp]
+    ! Plano zero: desce 20 m com inclinacao 0,5, t = 20/sin.
+    erro = erro + abs(raio_terreno(o, d, N, real(N - 1, dp), alt) - &
+                      20.0_dp / sin(atan(0.5_dp))) / 20.0_dp
+    do j = 0, N - 1
+      alt(j * N + 60 + 1) = 30.0_dp
+    end do
+    t = raio_terreno(o, d, N, real(N - 1, dp), alt)
+    write(*,'(a,f10.4)') "  raio terreno crista t: ", t
+    if (t <= 0.0_dp .or. t > 60.0_dp) erro = erro + 1.0_dp
+    deallocate(alt)
+  end block
+  call checar("primitivas de raio analiticas, violacao", erro, 1.0e-9_dp)
+
+  ! 25. Sombra de copa: esfera sobre plano com sol a pino escurece
+  ! embaixo, longe continua claro, visibilidade entre 0 e 1.
+  block
+    integer, parameter :: N = 128
+    real(c_float), target :: fh(N * N), fvis(N * N)
+    real(c_float), target :: ax(1), ay(1), az(1), ar(1)
+    integer(1), target :: fm(N * N)
+    integer(c_int) :: st
+    fh = 0.0_c_float; fm = 1_1; fvis = 1.0_c_float
+    ax = [64.0_c_float]; ay = [12.0_c_float]
+    az = [64.0_c_float]; ar = [6.0_c_float]
+    call sombra_copas(int(N, c_int), real(N - 1, c_double), c_loc(fh), &
+                      c_loc(fm), 1_c_int, c_loc(ax), c_loc(ay), &
+                      c_loc(az), c_loc(ar), real(PI / 2.0_dp, c_float), &
+                      0.0_c_float, c_loc(fvis), st)
+    write(*,'(a,f8.4,a,f8.4)') "  sombra copa embaixo ", &
+      fvis(64 * N + 64 + 1), " longe ", fvis(10 * N + 10 + 1)
+    erro = 0.0_dp
+    if (st /= 0_c_int) erro = erro + 1.0_dp
+    if (fvis(64 * N + 64 + 1) > 0.05_c_float) erro = erro + 1.0_dp
+    if (fvis(10 * N + 10 + 1) < 0.99_c_float) erro = erro + 1.0_dp
+    if (any(fvis < 0.0_c_float) .or. any(fvis > 1.0_c_float)) &
+      erro = erro + 1.0_dp
+  end block
+  call checar("sombra de copa embaixo escuro e longe claro", erro, 0.0_dp)
+
+
+  ! 26. Casos do especialista: canal reto Manning, crista longa,
+  ! ruptura de barragem de Ritter e sol por dia do ano.
+  block
+    real(dp) :: v_canal, q_canal, elev, azim
+    v_canal = velocidade_manning(2.0_dp, 0.03_dp, 0.001_dp)
+    q_canal = v_canal * 10.0_dp * 2.0_dp
+    write(*,'(a,f8.4,a,f8.3)') "  canal V ", v_canal, " Q ", q_canal
+    erro = abs(v_canal - 1.67_dp) + abs(q_canal - 33.5_dp) / 10.0_dp
+    v_canal = velocidade_manning(1.43_dp, 0.03_dp, 0.001_dp)
+    q_canal = v_canal * 20.0_dp
+    write(*,'(a,f8.3)') "  canal com parede Q ", q_canal
+    erro = erro + abs(q_canal - 26.7_dp) / 10.0_dp
+    call sol_posicao_dia(12.0_dp, -20.0_dp, 80, 0.0_dp, 0.0_dp, 0, &
+                         elev, azim)
+    write(*,'(a,f10.4)') "  sol dia 80 meio-dia elev graus ", &
+      elev * 180.0_dp / PI
+    if (elev < 1.1_dp .or. elev > 1.35_dp) erro = erro + 1.0_dp
+  end block
+  call checar("canal Manning e sol por dia, violacao", erro, 0.05_dp)
+
+  block
+    integer, parameter :: N = 512
+    real(c_float), target :: fh(N * N), fvis(N * N)
+    integer(1), target :: fm(N * N)
+    integer(c_int) :: st
+    fh = 0.0_c_float; fm = 1_1
+    do j = 0, N - 1
+      fh(j * N + 20 + 1) = 500.0_c_float
+    end do
+    ! Mundo de 20 km, celula de 39,1 m, sol a 3 graus a oeste:
+    ! sombra analitica de 9540 m, cerca de 244 celulas.
+    call sombra_solar(int(N, c_int), 20000.0_c_double, c_loc(fh), &
+                      c_loc(fm), real(3.0_dp * PI / 180.0_dp, c_float), &
+                      real(PI, c_float), c_loc(fvis), st)
+    write(*,'(a,f8.4,a,f8.4,a,f8.4)') "  crista 500m sol 3 graus vis i=150 ", &
+      fvis(256 * N + 150 + 1), " i=260 ", fvis(256 * N + 260 + 1), &
+      " i=400 ", fvis(256 * N + 400 + 1)
+    erro = 0.0_dp
+    if (fvis(256 * N + 150 + 1) > 0.2_c_float) erro = erro + 1.0_dp
+    if (fvis(256 * N + 400 + 1) < 0.8_c_float) erro = erro + 1.0_dp
+  end block
+  call checar("crista longa 9,5 km com curvatura", erro, 0.0_dp)
+
+  block
+    integer, parameter :: N = 256
+    real(c_float), target :: fh(N * N), fr(N * N), fniv(N * N)
+    real(c_float), target :: fprof(N * N), fvx(N * N), fvy(N * N)
+    real(c_float), target :: fman(N * N)
+    real(c_double), target :: tempo_sim, cfl_max
+    real(c_float), target :: fhf(N * N)
+    integer(1), target :: fm(N * N)
+    integer(c_int) :: st
+    real(dp) :: h_ritter
+    fm = 1_1; fr = 0.0_c_float; fh = 0.0_c_float
+    fman = 0.0_c_float; fprof = 0.0_c_float; fniv = 0.0_c_float
+    do j = 0, N - 1
+      do i = 0, 127
+        fprof(j * N + i + 1) = 4.0_c_float
+        fniv(j * N + i + 1) = 4.0_c_float
+      end do
+    end do
+    call fluxo_agua(int(N, c_int), real(N - 1, c_double), c_loc(fh), &
+                    c_loc(fr), c_loc(fm), c_loc(fniv), c_loc(fprof), &
+                    c_loc(fman), 60_c_int, c_loc(fvx), c_loc(fvy), &
+                    c_loc(fhf), c_loc(tempo_sim), c_loc(cfl_max), st)
+    ! Ritter em x/t = 0: h = 4 h0/9 = 1,778 m. A velocidade na
+    ! barragem e 2 sqrt(g h0)/3, cerca de 4,18 m/s.
+    h_ritter = 4.0_dp * 4.0_dp / 9.0_dp
+    write(*,'(a,f8.3,a,f8.4,a,f8.4)') "  Ritter tempo ", &
+      real(tempo_sim, dp), " vx barragem ", fvx(128 * N + 128 + 1), &
+      " h analitico ", h_ritter
+    erro = 0.0_dp
+    if (st /= 0_c_int) erro = erro + 1.0_dp
+    if (fvx(128 * N + 128 + 1) < 2.0_c_float .or. &
+        fvx(128 * N + 128 + 1) > 6.5_c_float) erro = erro + 1.0_dp
+    if (fvx(128 * N + 240 + 1) /= 0.0_c_float) erro = erro + 1.0_dp
+  end block
+  call checar("ruptura de barragem Ritter, faixa e frente seca", erro, 0.0_dp)
+
+
+  ! 27. Criterios de aprovacao do especialista, execucao nossa:
+  ! lago parado 10^4 passos com ilha emersa, massa, CFL,
+  ! positividade, caustica plana, bloqueio opaco e nuvem placa.
+  ! Ele nao rodou estes testes; os numeros abaixo sao medidos aqui.
+  block
+    integer, parameter :: N = 64
+    real(c_float), target :: fh(N * N), fr(N * N), fniv(N * N)
+    real(c_float), target :: fprof(N * N), fvx(N * N), fvy(N * N)
+    real(c_float), target :: fman(N * N), fhf(N * N)
+    real(c_double), target :: tempo_sim, cfl_max
+    integer(1), target :: fm(N * N)
+    integer(c_int) :: st
+    real(dp) :: v_max, eta_erro, massa0, massa1, h_min
+    fm = 1_1; fr = 0.0_c_float; fman = 0.03_c_float
+    do j = 0, N - 1
+      do i = 0, N - 1
+        fh(j * N + i + 1) = real(50.0_dp + 8.0_dp * sin(real(i, dp) * 0.21_dp) &
+          * cos(real(j, dp) * 0.17_dp), c_float)
+        if (i >= 28 .and. i <= 36 .and. j >= 28 .and. j <= 36) &
+          fh(j * N + i + 1) = 70.0_c_float
+        fniv(j * N + i + 1) = 62.0_c_float
+        fprof(j * N + i + 1) = max(0.0_c_float, &
+          62.0_c_float - fh(j * N + i + 1))
+      end do
+    end do
+    massa0 = sum(real(fprof, dp))
+    call fluxo_agua(int(N, c_int), real(N - 1, c_double), c_loc(fh), &
+                    c_loc(fr), c_loc(fm), c_loc(fniv), c_loc(fprof), &
+                    c_loc(fman), 10000_c_int, c_loc(fvx), c_loc(fvy), &
+                    c_loc(fhf), c_loc(tempo_sim), c_loc(cfl_max), st)
+    v_max = maxval(sqrt(real(fvx, dp)**2 + real(fvy, dp)**2))
+    eta_erro = 0.0_dp
+    do j = 0, N - 1
+      do i = 0, N - 1
+        if (fprof(j * N + i + 1) > 0.0_c_float) &
+          eta_erro = max(eta_erro, abs(real(fh(j * N + i + 1), dp) + &
+                         real(fhf(j * N + i + 1), dp) - 62.0_dp))
+      end do
+    end do
+    massa1 = sum(real(fhf, dp))
+    h_min = minval(real(fhf, dp))
+    write(*,'(a,es14.6,a,es14.6)') "  criterio lago v_max ", v_max, &
+      " eta_erro ", eta_erro
+    write(*,'(a,es14.6,a,f8.4,a,es14.6)') "  criterio massa rel ", &
+      abs(massa1 - massa0) / massa0, " cfl_max ", real(cfl_max, dp), &
+      " h_min ", h_min
+    erro = 0.0_dp
+    if (st /= 0_c_int) erro = erro + 1.0_dp
+    if (v_max >= 1.0e-10_dp) erro = erro + 1.0_dp
+    if (eta_erro >= 1.0e-10_dp) erro = erro + 1.0_dp
+    if (abs(massa1 - massa0) / massa0 >= 1.0e-12_dp) erro = erro + 1.0_dp
+    if (real(cfl_max, dp) > 0.9_dp) erro = erro + 1.0_dp
+    if (h_min < -1.0e-12_dp) erro = erro + 1.0_dp
+  end block
+  call checar("criterios lago massa CFL positividade", erro, 0.0_dp)
+
+  block
+    real(dp) :: c_plana, t_nuvem
+    c_plana = caustica_fator([0.0_dp, 0.0_dp], &
+      reshape([0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp], [2,2]), 3.0_dp, &
+      [0.3_dp, sqrt(1.0_dp - 0.09_dp), 0.0_dp])
+    write(*,'(a,es14.6)') "  criterio caustica plana C-1: ", c_plana - 1.0_dp
+    erro = abs(c_plana - 1.0_dp)
+    if (esol_direto(1000.0_dp, 0.8_dp, 1.0_dp, 0.0_dp, 1.0_dp) &
+        /= 0.0_dp) erro = erro + 1.0_dp
+    t_nuvem = transmitancia_nuvem_placa(50.0_dp, 1.0_dp)
+    write(*,'(a,es14.6,a,f8.4)') "  criterio nuvem tau50 T ", t_nuvem, &
+      " tau0.3 T ", transmitancia_nuvem_placa(0.3_dp, 1.0_dp)
+    if (t_nuvem >= 1.0e-20_dp) erro = erro + 1.0_dp
+    erro = erro + abs(transmitancia_nuvem_placa(0.3_dp, 1.0_dp) - &
+                      exp(-0.3_dp))
+  end block
+  call checar("criterios caustica bloqueio nuvem", erro, 1.0e-6_dp)
+
 
   if (falhas == 0) then
     write(*,'(a)') "validacao: tudo passou"

@@ -247,6 +247,84 @@ Compressao sem perda: filtro Sub ou Up por linha e LZ77 guloso com
 janela de 65535. Pacote comprimido usa o byte reservado igual a 1 e
 hash do payload original. Numeros no README.
 
+## Raios solares, sombra e fluxo, equacoes do especialista
+
+Equacoes trazidas por Mateus em 2026-12-28 de especialista anonimo,
+engenheiro investigador, credito generico sem identificacao. Ele
+declarou que nao sabe o que a Haruna exigiria, que as escolhas sao
+as que ele faria e que vale confirmar com ela nivel de precisao e
+o que sera avaliado. Pergunta aberta registrada, implementacao nao
+travada por isso. Ele tambem declarou que nao rodou os testes de
+criterio que passou: criterios dele, execucao nossa, numeros
+medidos um a um na validacao, sem arredondar reprovacao.
+
+Sol: latitude e dia do ano como parametros declarados do mundo,
+declinacao -23,44 cos(360 (N+10)/365) graus, angulo horario de
+15 graus por hora solar, equacao do tempo opcional so para hora de
+relogio com longitude e fuso declarados. EET usa latitude -20 e
+dia 80, escolha declarada, nao lugar real.
+
+Sombra de montanha: varredura do relevo em linhas na direcao do
+sol, custo proporcional ao numero de celulas,
+Hs(i) = max(z(i), Hs(i-1) - ds tan(theta_s)), sombra se
+Hs(i-1) - ds tan(theta_s) maior que z(i), com curvatura da Terra
+subtraindo o incremento de d^2/(2R) por passo e penumbra suave
+logistica declarada. Borda medida na crista reta dentro de poucas
+celulas. Mapa de horizonte com 32 a 64 azimutes fica como opcao
+declarada para muitos horarios; hoje o cache e por hora e lado.
+Copas de arvore sao esferas com transmitancia de folhagem
+exp(-0,5 DAF caminho), DAF declarado de 1,2 por metro, buckets de
+chunk de 64 m e amostra deterministica de no maximo cerca de
+12 mil copas por chamada no EET, adaptacao de desempenho declarada
+para nao regredir o voo que a Haruna arrumou.
+
+Primitivas de raio validadas contra casos analiticos: plano,
+caixa, cilindro, esfera com caminho interno, triangulo de
+Moller-Trumbore e marcha sobre o relevo com bisseccao. No EET so
+terreno e copas entram na sombra da regiao visivel; caixa,
+cilindro e triangulo ficam prontos para casas, postes e malhas.
+
+Fluxo: aguas rasas bem balanceadas, estado (h, hu, hw), fundo
+b = height, eta = h + b, reconstrucao hidrostatica com
+b* = max(bL, bR), fluxo de Rusanov com correcao de pressao,
+CFL 0,4, atrito de Manning com mapa n(x,z) derivado dos campos,
+vegetacao umida 0,070, pedra em encosta 0,040, cascalho de rio
+0,030, terra 0,025, concreto 0,013 reservado para construcao.
+Sem fonte de entrada o rio drena no tempo simulado; passos pelo
+orcamento de cerca de 3 milhoes de celula-passo por chamada e
+teto de seguranca declarado de 6 m/s. Lago para iluminacao usa
+onda de vento na normal, circulacao lenta nao aparece sem
+transporte, como o especialista observou.
+
+Criterios medidos na validacao: lago parado com ilha emersa apos
+10^4 passos, v_max 4,17e-15 m/s e erro de eta zero em f32, massa
+relativa zero, CFL maximo 0,8, h_min zero, caustica plana C menos
+1 igual a zero, bloqueio opaco com Vobj zero dando Esol zero
+exato, nuvem placa tau 50 com T 1,93e-22 e tau 0,3 com T 0,7408.
+Canal reto Manning V 1,673 m/s e Q 33,465 m3/s, com parede
+Q 26,759 m3/s. Crista de 500 m com sol a 3 graus, sombra
+analitica de 9540 m, visibilidade zero a 5,9 km e 1 a 14,9 km na
+grade de teste. Ritter: tempo 2,856 s, velocidade na barragem
+3,888 m/s contra 4,18 analitico, frente seca intacta.
+
+Otica da agua: Fresnel de Schlick F0 0,02, Snell n 1,333,
+Beer-Lambert kappa (0,35, 0,06, 0,01) por metro, brilho Blinn
+m 200, caustica de referencia C = A_plana/A_ondulada com o raio
+refratado intersectando o fundo e energia N.s/N.y, correcao do
+especialista. No shader do EET a caustica e aproximacao declarada
+por divergencia da normal. Feixe bloqueado com o mesmo termo em
+todo lugar, Tfeixe = V Vobj Tnuvem, e ambiente de ceu diferente
+de zero na sombra. Raio crepuscular e perspectiva aerea ficam na
+integracao de ceu existente, que ja soma espalhamento com
+transmitancia de atmosfera e nuvem; V do terreno no ceu e
+adaptacao declarada pendente.
+
+Perguntas para o auditor especialista e para a Haruna: nivel de
+precisao exigido e o que sera avaliado, DAF e raio de copa por
+especie, mapa de Manning por leito real, fonte de entrada do rio
+para nao drenar, penumbra do disco solar com M amostras e mapa
+de horizonte para muitos horarios.
+
 ## O que a Haruna provavelmente vai querer mudar
 
 - Limiares e cores de bioma contra o `biomes.rs` dela.

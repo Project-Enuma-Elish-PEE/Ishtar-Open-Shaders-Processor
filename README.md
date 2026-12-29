@@ -351,6 +351,30 @@ cento a mais, geracao server-side com cache.
   copa sobre a textura, nao a arvore 3D: juntar e mostrar no 3D e
   trabalho do EET.
 
+## Raios, sombra e fluxo 0.5.0
+
+Sol esferico por latitude e dia do ano declarados, sombra de
+montanha por varredura de horizonte com curvatura da Terra,
+sombra de copas esfericas com transmitancia de folhagem e
+buckets de chunk, primitivas de raio validadas e fluxo por aguas
+rasas bem balanceadas com Rusanov, reconstrucao hidrostatica,
+CFL 0,4 e mapa de Manning por leito. Equacoes de especialista
+anonimo trazidas por Mateus, credito generico, detalhe e numeros
+em `docs/CIENCIAS.md`. Criterios dele executados aqui: lago
+parado 10^4 passos v_max 4,17e-15, massa relativa zero, CFL
+maximo 0,8, caustica plana exata, bloqueio opaco zero exato,
+nuvem tau 50 abaixo de 1e-20. Pergunta aberta para a Haruna:
+nivel de precisao exigido e o que sera avaliado.
+
+Apresentacao artistica do ceu, camada declarada sobre a fisica a
+pedido de Mateus por dica de amigo dele: saturacao e contraste
+exagerados, azul mais vivo, sol amarelo e vermelho fortes no
+nascer e por, gradiente colorido estilo No Game No Life, padrao
+ligado e desligavel com `ISHTAR_CEU_FISICO=1`. Fisica e radiancia
+validada nao mudam; o exagero entra depois do mapeamento de cor.
+Amostras antes e depois no EET, `amostras/ceu-17h-antes.png` e
+`amostras/ceu-17h-depois.png`.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.

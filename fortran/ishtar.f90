@@ -33,6 +33,16 @@ module ishtar_nucleo
   implicit none
   private
   public :: gerar, gerar_campos, superficie_agua, gerar_normal_agua
+  public :: sol_posicao, sol_posicao_dia, velocidade_manning
+  public :: sombra_solar, fluxo_agua
+  public :: fresnel_agua, refracao_snell, beer_lambert
+  public :: passo_raio_crepuscular
+  public :: raio_plano, raio_caixa, raio_cilindro, raio_esfera
+  public :: raio_triangulo, raio_terreno, transmitancia_folha
+  public :: sombra_copas
+  public :: transmitancia_feixe, esol_direto
+  public :: transmitancia_nuvem_placa, caustica_fator
+  public :: apresentacao_ceu
   public :: fase_rayleigh, fase_mie, massa_de_ar, dispersao_omega
   public :: fresnel_schlick, f0_agua, ruido_grad, fbm_grad, altura_grad
   public :: agua_campo, ceu_radiancia, brdf_lambert
@@ -965,6 +975,45 @@ contains
     !$omp end parallel do
   end subroutine gerar
 
+  ! Apresentacao artistica do ceu, camada declarada sobre a fisica
+  ! a pedido de Mateus em 2026-12-28, dica de amigo dele: a Haruna
+  ! odeia a vida real, exagerar nas cores da aceite mais rapido,
+  ! ceu colorido estilo No Game No Life. Saturacao, contraste,
+  ! azul mais vivo e sol amarelo e vermelho exagerados no nascer
+  ! e por. Nao contamina numero validado: radiancia fisica entra,
+  ! cor de apresentacao sai. Desligavel com ISHTAR_CEU_FISICO=1.
+  pure subroutine apresentacao_ceu(r, g, b, elev_sol)
+    real(dp), intent(inout) :: r, g, b
+    real(dp), intent(in) :: elev_sol
+    real(dp) :: luma, quente, frio
+    luma = 0.2126_dp * r + 0.7152_dp * g + 0.0722_dp * b
+    ! Saturacao exagerada em torno da luminancia.
+    r = luma + (r - luma) * 1.55_dp
+    g = luma + (g - luma) * 1.55_dp
+    b = luma + (b - luma) * 1.55_dp
+    ! Azul vivo onde o ceu ja e azul, amarelo e vermelho onde o
+    ! sol baixo ja esquenta a cor.
+    frio = max(0.0_dp, b - r)
+    b = b + frio * 0.55_dp
+    g = g + frio * 0.18_dp
+    quente = max(0.0_dp, r - b) * &
+             max(0.0_dp, 1.0_dp - max(0.0_dp, elev_sol) / 0.45_dp)
+    r = r + quente * 0.85_dp
+    g = g + quente * 0.28_dp
+    b = b - quente * 0.35_dp
+    ! Contraste em S suave, sem estourar o branco da nuvem.
+    r = contraste_s(r); g = contraste_s(g); b = contraste_s(b)
+    r = limitar(r); g = limitar(g); b = limitar(b)
+  end subroutine apresentacao_ceu
+
+  pure function contraste_s(v) result(r)
+    real(dp), intent(in) :: v
+    real(dp) :: r, x
+    x = max(0.0_dp, min(1.0_dp, v))
+    r = x * x * (3.0_dp - 2.0_dp * x)
+    r = 0.35_dp * x + 0.65_dp * r
+  end function contraste_s
+
   subroutine pixel_ceu(x, y, largura, altura_px, tempo, elev_s, azim_s, &
                        genero, semente, rad_zenite, r, g, b)
     integer, intent(in) :: x, y, largura, altura_px, genero
@@ -999,6 +1048,13 @@ contains
                          passos_nuvem, rad, rad_zenite)
     end block
     r = tom(rad(1)); g = tom(rad(2)); b = tom(rad(3))
+    block
+      character(8) :: fisico
+      integer :: tam
+      call get_environment_variable("ISHTAR_CEU_FISICO", fisico, tam)
+      if (.not. (tam == 1 .and. fisico(1:1) == "1")) &
+        call apresentacao_ceu(r, g, b, elev_s)
+    end block
   end subroutine pixel_ceu
 
   pure function smoothstep_dp(a, b, x) result(s)
@@ -1316,12 +1372,13 @@ contains
     type(c_ptr), intent(in) :: height, river, temp, humid, mask, saida
     integer(c_int), intent(out) :: status
     real(c_float), pointer :: fh(:), fr(:), ft(:), fu(:)
-    real(c_float), allocatable, target :: nivel(:), prof(:)
+    real(c_float), allocatable, target :: nivel(:), prof(:), vis(:)
     integer(c_int) :: status_sup
     integer(1), pointer :: fm(:), px(:)
     integer :: i, j, i0, i1, j0, j1, idx
     real(dp) :: celula, h, agua_nivel, rio, temperatura, umidade
     real(dp) :: dhdx, dhdy, incl, r, g, b, lx, ly, lz, nx, ny, nz, inv, ndotl, escala
+    real(dp) :: ambiente, direta
     logical :: tem_mask
 
     status = 0_c_int
@@ -1336,11 +1393,20 @@ contains
     call c_f_pointer(mask, fm, [int(n, c_int64_t) * int(n, c_int64_t)])
     call c_f_pointer(saida, px, [int(n, c_int64_t) * int(n, c_int64_t) * 4_c_int64_t])
     allocate(nivel(int(n, c_int64_t) * int(n, c_int64_t)), &
-             prof(int(n, c_int64_t) * int(n, c_int64_t)))
+             prof(int(n, c_int64_t) * int(n, c_int64_t)), &
+             vis(int(n, c_int64_t) * int(n, c_int64_t)))
     call superficie_agua(n, mundo_m, mar_m, height, river, mask, &
                          c_loc(nivel), c_loc(prof), status_sup)
     if (status_sup /= 0_c_int) then
       status = status_sup; return
+    end if
+    vis = 1.0_c_float
+    if (iluminar == 1_c_int) then
+      call sombra_solar(n, mundo_m, height, mask, sol_elev, sol_azim, &
+                        c_loc(vis), status_sup)
+      if (status_sup /= 0_c_int) then
+        status = status_sup; return
+      end if
     end if
     celula = mundo_m / real(n - 1, dp)
     lx = cos(real(sol_elev, dp)) * cos(real(sol_azim, dp))
@@ -1349,7 +1415,8 @@ contains
 
     !$omp parallel do schedule(static) collapse(2) &
     !$omp& private(i, j, i0, i1, j0, j1, idx, h, agua_nivel, rio, temperatura, &
-    !$omp& umidade, dhdx, dhdy, incl, r, g, b, nx, ny, nz, inv, ndotl, escala) &
+    !$omp& umidade, dhdx, dhdy, incl, r, g, b, nx, ny, nz, inv, ndotl, escala, &
+    !$omp& ambiente, direta) &
     !$omp& if(int(n, c_int64_t) * int(n, c_int64_t) > 16384_c_int64_t)
     do j = 0, n - 1
       do i = 0, n - 1
@@ -1374,8 +1441,14 @@ contains
             inv = 1.0_dp / sqrt(dhdx * dhdx + dhdy * dhdy + 1.0_dp)
             nx = -dhdx * inv; ny = -dhdy * inv; nz = inv
             ndotl = max(0.0_dp, nx * lx + ny * ly + nz * lz)
-            escala = 0.30_dp + PI * brdf_lambert(1.0_dp) * ndotl * &
-                     max(0.0_dp, lz + 0.25_dp)
+            ! Ambiente hemisferico cai com o sol abaixo do horizonte
+            ! e a direta e multiplicada pela visibilidade da sombra
+            ! do terreno: noite sem direta, vale em sombra so com
+            ! ambiente. Energia nunca negativa por construcao.
+            ambiente = 0.30_dp * max(0.08_dp, min(1.0_dp, lz + 0.35_dp))
+            direta = PI * brdf_lambert(1.0_dp) * ndotl * &
+                     max(0.0_dp, lz) * real(vis(idx), dp)
+            escala = ambiente + direta
             r = r * escala; g = g * escala; b = b * escala
           end if
         end if
@@ -1417,6 +1490,762 @@ contains
       call misturar(r, g, b, 0.15_dp, 0.42_dp, 0.58_dp, min(0.85_dp, rio))
     end if
   end subroutine cor_campos
+
+  ! Posicao do sol por angulo horario esferico. Parametros declarados:
+  ! latitude e declinacao em graus sao do mundo, nao de um lugar real;
+  ! quem chama escolhe. Convencao: x para leste, y (linha j) para sul,
+  ! vetor para o sol (cos elev cos azim, cos elev sin azim, sin elev)
+  ! em (x, y, cima). Hora solar local, sem equacao do tempo nem fuso.
+  pure subroutine sol_posicao(hora, lat_graus, decl_graus, elev, azim)
+    real(dp), intent(in) :: hora, lat_graus, decl_graus
+    real(dp), intent(out) :: elev, azim
+    real(dp) :: lat, decl, ang_horario, x_leste, y_sul, z_cima
+    lat = lat_graus * PI / 180.0_dp
+    decl = decl_graus * PI / 180.0_dp
+    ang_horario = (hora - 12.0_dp) * PI / 12.0_dp
+    x_leste = -cos(decl) * sin(ang_horario)
+    y_sul = -(sin(decl) * cos(lat) - cos(decl) * sin(lat) * cos(ang_horario))
+    z_cima = sin(lat) * sin(decl) + cos(lat) * cos(decl) * cos(ang_horario)
+    elev = asin(max(-1.0_dp, min(1.0_dp, z_cima)))
+    azim = atan2(y_sul, x_leste)
+  end subroutine sol_posicao
+
+  ! Sol por latitude e dia do ano, formulas do especialista:
+  ! declinacao -23,44 cos(360 (N+10)/365) graus, angulo horario
+  ! 15 graus por hora solar. Equacao do tempo opcional so quando a
+  ! entrada e hora de relogio, com longitude e fuso declarados.
+  pure subroutine sol_posicao_dia(hora, lat_graus, dia, longitude, &
+                                  long_fuso, hora_relogio, elev, azim)
+    real(dp), intent(in) :: hora, lat_graus, longitude, long_fuso
+    integer, intent(in) :: dia, hora_relogio
+    real(dp), intent(out) :: elev, azim
+    real(dp) :: decl, hora_solar, b, eot
+    decl = -23.44_dp * cos(2.0_dp * PI * real(dia + 10, dp) / 365.0_dp)
+    hora_solar = hora
+    if (hora_relogio /= 0) then
+      b = 2.0_dp * PI * real(dia - 81, dp) / 364.0_dp
+      eot = 9.87_dp * sin(2.0_dp * b) - 7.53_dp * cos(b) - &
+            1.5_dp * sin(b)
+      hora_solar = hora + (4.0_dp * (longitude - long_fuso) + eot) / 60.0_dp
+    end if
+    call sol_posicao(hora_solar, lat_graus, decl, elev, azim)
+  end subroutine sol_posicao_dia
+
+  ! Manning em canal: V = (1/n) R^(2/3) sqrt(declive).
+  pure function velocidade_manning(raio_hidraulico, n_manning, declive) result(v)
+    real(dp), intent(in) :: raio_hidraulico, n_manning, declive
+    real(dp) :: v
+    v = (1.0_dp / n_manning) * raio_hidraulico**(2.0_dp / 3.0_dp) * &
+        sqrt(max(0.0_dp, declive))
+  end function velocidade_manning
+
+  pure function bilinear_dp(campo, n, x, y) result(v)
+    real(dp), intent(in) :: campo(:)
+    integer, intent(in) :: n
+    real(dp), intent(in) :: x, y
+    real(dp) :: v, fx, fy
+    integer :: i0, j0, i1, j1
+    if (x < 0.0_dp .or. y < 0.0_dp .or. x > real(n - 1, dp) .or. &
+        y > real(n - 1, dp)) then
+      v = -1.0e6_dp
+      return
+    end if
+    i0 = min(n - 2, max(0, floor(x))); i1 = i0 + 1
+    j0 = min(n - 2, max(0, floor(y))); j1 = j0 + 1
+    fx = x - real(i0, dp); fy = y - real(j0, dp)
+    v = campo(j0 * n + i0 + 1) * (1.0_dp - fx) * (1.0_dp - fy) + &
+        campo(j0 * n + i1 + 1) * fx * (1.0_dp - fy) + &
+        campo(j1 * n + i0 + 1) * (1.0_dp - fx) * fy + &
+        campo(j1 * n + i1 + 1) * fx * fy
+  end function bilinear_dp
+
+  ! Visibilidade do sol direto por celula, 0 sombra total e 1 sol
+  ! pleno, oclusao do terreno na regiao inteira que entra. Varredura
+  ! de horizonte em O(n^2): S(x) e a altura oclusora projetada na
+  ! celula, S(x) = max(h(x+d), S(x+d)) - tan(elev) * celula, com d de
+  ! uma celula na direcao horizontal do sol e amostra bilinear. A
+  ! ordem de varredura segue o sinal da direcao, entao o vizinho
+  ! adiante ja esta calculado. Fora da regiao nao oclui: sombra longa
+  ! de fora pede halo de quem chama, declarado. Penumbra suave por
+  ! logistica na diferenca de altura, largura artistica declarada.
+  ! Noite, elevacao menor ou igual a zero: visibilidade zero.
+  subroutine sombra_solar(n, mundo_m, height, mask, sol_elev, sol_azim, &
+                          visibilidade, status)
+    integer(c_int), intent(in) :: n
+    real(c_double), intent(in) :: mundo_m
+    real(c_float), intent(in) :: sol_elev, sol_azim
+    type(c_ptr), intent(in) :: height, mask, visibilidade
+    integer(c_int), intent(out) :: status
+    real(c_float), pointer :: fh(:), fvis(:)
+    integer(1), pointer :: fm(:)
+    real(dp), allocatable :: h(:), occ(:), dist_occ(:)
+    integer :: i, j, idx, i_ini, i_fim, i_passo, j_ini, j_fim, j_passo
+    real(dp) :: celula, elev, dx, dy, tang, adiante, largura
+    status = 0_c_int
+    if (n <= 1) then
+      status = 1_c_int; return
+    end if
+    call c_f_pointer(height, fh, [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(mask, fm, [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(visibilidade, fvis, &
+                     [int(n, c_int64_t) * int(n, c_int64_t)])
+    elev = real(sol_elev, dp)
+    if (elev <= 0.0_dp) then
+      fvis = 0.0_c_float
+      return
+    end if
+    allocate(h(int(n, c_int64_t) * int(n, c_int64_t)), &
+             occ(int(n, c_int64_t) * int(n, c_int64_t)), &
+             dist_occ(int(n, c_int64_t) * int(n, c_int64_t)))
+    h = real(fh, dp)
+    ! Sentinela perto do terreno: canto ainda nao calculado no
+    ! bilinear nao pode envenenar a amostra com peso minusculo.
+    occ = minval(h) - 10000.0_dp
+    dist_occ = 0.0_dp
+    celula = mundo_m / real(n - 1, dp)
+    dx = cos(real(sol_azim, dp)); dy = sin(real(sol_azim, dp))
+    tang = tan(min(elev, 1.45_dp))
+    if (dx >= 0.0_dp) then
+      i_ini = n - 1; i_fim = 0; i_passo = -1
+    else
+      i_ini = 0; i_fim = n - 1; i_passo = 1
+    end if
+    if (dy >= 0.0_dp) then
+      j_ini = n - 1; j_fim = 0; j_passo = -1
+    else
+      j_ini = 0; j_fim = n - 1; j_passo = 1
+    end if
+    do j = j_ini, j_fim, j_passo
+      do i = i_ini, i_fim, i_passo
+        idx = j * n + i + 1
+        ! Terreno adiante so entra como oclusor se estiver acima da
+        ! celula; plano adiante nao pode resetar a sombra que decai.
+        adiante = bilinear_dp(h, n, real(i, dp) + dx, real(j, dp) + dy)
+        if (adiante <= h(idx)) adiante = -1.0e6_dp
+        block
+          real(dp) :: occ_ant, dist_ant, curvatura
+          occ_ant = bilinear_dp(occ, n, real(i, dp) + dx, real(j, dp) + dy)
+          dist_ant = bilinear_dp(dist_occ, n, real(i, dp) + dx, &
+                                 real(j, dp) + dy)
+          if (dist_ant < 0.0_dp) dist_ant = 0.0_dp
+          ! Curvatura da Terra: oclusor longe abaixa d^2/(2R),
+          ! incremento por passo da varredura.
+          curvatura = ((dist_ant + celula)**2 - dist_ant**2) / &
+                      (2.0_dp * 6371000.0_dp)
+          if (adiante >= occ_ant) then
+            dist_occ(idx) = celula
+            adiante = adiante - tang * celula
+          else
+            dist_occ(idx) = dist_ant + celula
+            adiante = occ_ant - tang * celula - curvatura
+          end if
+        end block
+        occ(idx) = adiante
+        largura = max(2.0_dp, 0.35_dp * celula)
+        if (fm(idx) == 0_1) then
+          fvis(idx) = 0.0_c_float
+        else
+          fvis(idx) = real(1.0_dp / (1.0_dp + &
+            exp(max(-60.0_dp, min(60.0_dp, (adiante - h(idx)) / largura)))), &
+            c_float)
+        end if
+      end do
+    end do
+    deallocate(h, occ, dist_occ)
+  end subroutine sombra_solar
+
+  ! Fluxo da agua da Ishtar por aguas rasas bem balanceadas, equacoes
+  ! trazidas por Mateus de especialista anonimo em 2026-12-28:
+  ! estado U = (h, hu, hw), fundo b = height, eta = h + b = nivel da
+  ! superficie que a Ishtar decidiu, h inicial = profundidade.
+  ! Reconstrucao hidrostatica entre celulas, fluxo de Rusanov com
+  ! correcao de pressao, avanco explicito com CFL 0,4, atrito de
+  ! Manning com mapa n(x,z) apos cada passo, velocidade zero se
+  ! h < 1e-4. Mapa declarado por quem chama a partir do leito.
+  ! Lago parado sobre fundo irregular se mantem parado e a massa se
+  ! conserva a menos da fronteira reflexiva declarada: vizinho fora
+  ! da mascara ou do dominio entra como a propria celula. Sem fonte
+  ! de entrada: rio escoa e drena durante o tempo simulado, o campo
+  ! devolvido e a velocidade no fim dos passos pedidos. Quem chama
+  ! escolhe os passos pelo orcamento da regiao visivel.
+  subroutine fluxo_agua(n, mundo_m, height, river, mask, nivel, &
+                        profundidade, manning, passos, vx, vy, &
+                        h_final, tempo_simulado, cfl_max, status)
+    integer(c_int), intent(in) :: n, passos
+    real(c_double), intent(in) :: mundo_m
+    type(c_ptr), intent(in) :: height, river, mask, nivel, profundidade
+    type(c_ptr), intent(in) :: manning, vx, vy, h_final, tempo_simulado
+    type(c_ptr), intent(in) :: cfl_max
+    integer(c_int), intent(out) :: status
+    real(c_float), pointer :: fh(:), fr(:), fniv(:), fprof(:), fvx(:), fvy(:)
+    real(c_float), pointer :: fman(:), fhf(:)
+    real(c_double), pointer :: ftempo, fcfl
+    integer(1), pointer :: fm(:)
+    real(dp), allocatable :: h(:), hu(:), hw(:), fundo(:), du(:,:)
+    integer :: i, j, idx, passo, nn, paridade
+    real(dp) :: celula, dt, vmax, vel
+    real(dp), parameter :: G = 9.80665_dp
+    status = 0_c_int
+    if (n <= 1 .or. passos < 0) then
+      status = 1_c_int; return
+    end if
+    nn = n * n
+    call c_f_pointer(height, fh, [int(nn, c_int64_t)])
+    call c_f_pointer(river, fr, [int(nn, c_int64_t)])
+    call c_f_pointer(mask, fm, [int(nn, c_int64_t)])
+    call c_f_pointer(nivel, fniv, [int(nn, c_int64_t)])
+    call c_f_pointer(profundidade, fprof, [int(nn, c_int64_t)])
+    call c_f_pointer(manning, fman, [int(nn, c_int64_t)])
+    call c_f_pointer(tempo_simulado, ftempo)
+    call c_f_pointer(cfl_max, fcfl)
+    call c_f_pointer(h_final, fhf, [int(nn, c_int64_t)])
+    ftempo = 0.0_c_double; fcfl = 0.0_c_double
+    call c_f_pointer(vx, fvx, [int(nn, c_int64_t)])
+    call c_f_pointer(vy, fvy, [int(nn, c_int64_t)])
+    celula = mundo_m / real(n - 1, dp)
+    allocate(h(nn), hu(nn), hw(nn), fundo(nn), du(3, nn))
+    fundo = real(fh, dp)
+    h = max(0.0_dp, real(fprof, dp))
+    where (fm == 0_1) h = 0.0_dp
+    hu = 0.0_dp; hw = 0.0_dp
+    do passo = 1, passos
+      vmax = 0.0_dp
+      do idx = 1, nn
+        if (h(idx) > 1.0e-4_dp) then
+          vel = sqrt((hu(idx) / h(idx))**2 + (hw(idx) / h(idx))**2)
+          vmax = max(vmax, vel + sqrt(G * h(idx)))
+        end if
+      end do
+      if (vmax <= 0.0_dp) exit
+      dt = 0.4_dp * celula / vmax
+      ftempo = ftempo + real(dt, c_double)
+      ! CFL medido do passo: dt (ax/dx + az/dz) com ax, az limitados
+      ! por vmax, teto de 0,8 pela escolha dt = 0,4 celula/vmax.
+      fcfl = max(fcfl, real(dt * 2.0_dp * vmax / celula, c_double))
+      du = 0.0_dp
+      ! Interfaces em x: fluxo F entre i e i+1, com a correcao de
+      ! pressao de cada lado entrando na celula correspondente.
+      ! Paridade de i: interfaces da mesma paridade escrevem
+      ! celulas distintas, paralelismo sem atomic nem corrida.
+      do paridade = 0, 1
+        !$omp parallel do schedule(static) collapse(2) &
+        !$omp& private(i, j) &
+        !$omp& if(int(nn, c_int64_t) > 16384_c_int64_t)
+        do j = 0, n - 1
+          do i = paridade, n - 2, 2
+            call interface_x(n, i, j, h, hu, hw, fundo, fm, dt / celula, du)
+          end do
+        end do
+        !$omp end parallel do
+      end do
+      do paridade = 0, 1
+        !$omp parallel do schedule(static) collapse(2) &
+        !$omp& private(i, j) &
+        !$omp& if(int(nn, c_int64_t) > 16384_c_int64_t)
+        do j = paridade, n - 2, 2
+          do i = 0, n - 1
+            call interface_z(n, i, j, h, hu, hw, fundo, fm, dt / celula, du)
+          end do
+        end do
+        !$omp end parallel do
+      end do
+      ! Fronteira reflexiva do dominio: fluxo de parede
+      ! (0, g h^2/2, 0) em x e (0, 0, g h^2/2) em z, sem o qual a
+      ! borda acelera e o lago parado deixa de ser parado.
+      do j = 0, n - 1
+        idx = j * n + 1
+        du(2, idx) = du(2, idx) + dt / celula * G * h(idx)**2 / 2.0_dp
+        idx = j * n + n
+        du(2, idx) = du(2, idx) - dt / celula * G * h(idx)**2 / 2.0_dp
+      end do
+      do i = 0, n - 1
+        idx = i + 1
+        du(3, idx) = du(3, idx) + dt / celula * G * h(idx)**2 / 2.0_dp
+        idx = (n - 1) * n + i + 1
+        du(3, idx) = du(3, idx) - dt / celula * G * h(idx)**2 / 2.0_dp
+      end do
+      do idx = 1, nn
+        if (fm(idx) == 0_1) then
+          h(idx) = 0.0_dp; hu(idx) = 0.0_dp; hw(idx) = 0.0_dp
+          cycle
+        end if
+        h(idx) = max(0.0_dp, h(idx) + du(1, idx))
+        hu(idx) = hu(idx) + du(2, idx)
+        hw(idx) = hw(idx) + du(3, idx)
+        if (h(idx) < 1.0e-4_dp) then
+          hu(idx) = 0.0_dp; hw(idx) = 0.0_dp
+        else
+          ! Manning so freia: divide pelo fator maior que 1.
+          vel = sqrt((hu(idx) / h(idx))**2 + (hw(idx) / h(idx))**2)
+          vel = 1.0_dp + dt * G * real(fman(idx), dp)**2 * vel / h(idx)**(4.0_dp / 3.0_dp)
+          hu(idx) = hu(idx) / vel
+          hw(idx) = hw(idx) / vel
+          ! Teto de seguranca declarado de 6 m/s: encosta extrema
+          ! da fixture nao vira corredeira de 28 m/s.
+          vel = sqrt((hu(idx) / h(idx))**2 + (hw(idx) / h(idx))**2)
+          if (vel > 6.0_dp) then
+            hu(idx) = hu(idx) * 6.0_dp / vel
+            hw(idx) = hw(idx) * 6.0_dp / vel
+          end if
+        end if
+      end do
+    end do
+    fhf = real(h, c_float)
+    do idx = 1, nn
+      if (h(idx) > 1.0e-4_dp .and. fm(idx) /= 0_1) then
+        fvx(idx) = real(hu(idx) / h(idx), c_float)
+        fvy(idx) = real(hw(idx) / h(idx), c_float)
+      else
+        fvx(idx) = 0.0_c_float; fvy(idx) = 0.0_c_float
+      end if
+    end do
+    deallocate(h, hu, hw, fundo, du)
+  end subroutine fluxo_agua
+
+  ! Interface em x entre (i,j) e (i+1,j): reconstrucao hidrostatica
+  ! com b* = max(bL,bR), Rusanov e correcao g(h^2-h*^2)/2 de cada
+  ! lado. Acumula em du com sinais da atualizacao explicita. O
+  ! OpenMP escreve celulas distintas por interface em x? Nao: duas
+  ! interfaces vizinhas escrevem a mesma celula, entao o laco em x
+  ! roda por linhas com cada linha de um fio so, sem corrida.
+  subroutine interface_x(n, i, j, h, hu, hw, fundo, fm, dt_dx, du)
+    integer, intent(in) :: n, i, j
+    real(dp), intent(in) :: h(:), hu(:), hw(:), fundo(:), dt_dx
+    integer(1), intent(in) :: fm(:)
+    real(dp), intent(inout) :: du(:,:)
+    integer :: l, r
+    real(dp) :: bl, br, bs, hl, hr, ul, ur, wl, wr, a, f1, f2, f3
+    real(dp), parameter :: G = 9.80665_dp
+    l = j * n + i + 1; r = l + 1
+    if (fm(l) == 0_1 .and. fm(r) == 0_1) return
+    bl = fundo(l); br = fundo(r); bs = max(bl, br)
+    hl = max(0.0_dp, h(l) + bl - bs)
+    hr = max(0.0_dp, h(r) + br - bs)
+    ul = 0.0_dp; wl = 0.0_dp; ur = 0.0_dp; wr = 0.0_dp
+    if (h(l) > 1.0e-4_dp) then
+      ul = hu(l) / h(l); wl = hw(l) / h(l)
+    end if
+    if (h(r) > 1.0e-4_dp) then
+      ur = hu(r) / h(r); wr = hw(r) / h(r)
+    end if
+    a = max(abs(ul) + sqrt(G * hl), abs(ur) + sqrt(G * hr))
+    f1 = 0.5_dp * (hl * ul + hr * ur) - 0.5_dp * a * (hr - hl)
+    f2 = 0.5_dp * (hl * ul * ul + G * hl * hl / 2.0_dp + &
+                   hr * ur * ur + G * hr * hr / 2.0_dp) &
+         - 0.5_dp * a * (hr * ur - hl * ul)
+    f3 = 0.5_dp * (hl * ul * wl + hr * ur * wr) &
+         - 0.5_dp * a * (hr * wr - hl * wl)
+    du(1, l) = du(1, l) - dt_dx * f1
+    du(2, l) = du(2, l) - dt_dx * (f2 + G * (h(l)**2 - hl**2) / 2.0_dp)
+    du(3, l) = du(3, l) - dt_dx * f3
+    du(1, r) = du(1, r) + dt_dx * f1
+    du(2, r) = du(2, r) + dt_dx * (f2 + G * (h(r)**2 - hr**2) / 2.0_dp)
+    du(3, r) = du(3, r) + dt_dx * f3
+  end subroutine interface_x
+
+  subroutine interface_z(n, i, j, h, hu, hw, fundo, fm, dt_dz, du)
+    integer, intent(in) :: n, i, j
+    real(dp), intent(in) :: h(:), hu(:), hw(:), fundo(:), dt_dz
+    integer(1), intent(in) :: fm(:)
+    real(dp), intent(inout) :: du(:,:)
+    integer :: l, r
+    real(dp) :: bl, br, bs, hl, hr, ul, ur, wl, wr, a, g1, g2, g3
+    real(dp), parameter :: G = 9.80665_dp
+    l = j * n + i + 1; r = l + n
+    if (fm(l) == 0_1 .and. fm(r) == 0_1) return
+    bl = fundo(l); br = fundo(r); bs = max(bl, br)
+    hl = max(0.0_dp, h(l) + bl - bs)
+    hr = max(0.0_dp, h(r) + br - bs)
+    ul = 0.0_dp; wl = 0.0_dp; ur = 0.0_dp; wr = 0.0_dp
+    if (h(l) > 1.0e-4_dp) then
+      ul = hu(l) / h(l); wl = hw(l) / h(l)
+    end if
+    if (h(r) > 1.0e-4_dp) then
+      ur = hu(r) / h(r); wr = hw(r) / h(r)
+    end if
+    a = max(abs(wl) + sqrt(G * hl), abs(wr) + sqrt(G * hr))
+    g1 = 0.5_dp * (hl * wl + hr * wr) - 0.5_dp * a * (hr - hl)
+    g2 = 0.5_dp * (hl * wl * ul + hr * wr * ur) &
+         - 0.5_dp * a * (hr * ur - hl * ul)
+    g3 = 0.5_dp * (hl * wl * wl + G * hl * hl / 2.0_dp + &
+                   hr * wr * wr + G * hr * hr / 2.0_dp) &
+         - 0.5_dp * a * (hr * wr - hl * wl)
+    du(1, l) = du(1, l) - dt_dz * g1
+    du(2, l) = du(2, l) - dt_dz * g2
+    du(3, l) = du(3, l) - dt_dz * (g3 + G * (h(l)**2 - hl**2) / 2.0_dp)
+    du(1, r) = du(1, r) + dt_dz * g1
+    du(2, r) = du(2, r) + dt_dz * g2
+    du(3, r) = du(3, r) + dt_dz * (g3 + G * (h(r)**2 - hr**2) / 2.0_dp)
+  end subroutine interface_z
+
+  ! Otica da agua, equacoes do especialista anonimo: Fresnel de
+  ! Schlick com F0 = 0,02, Snell com n = 1,333, Beer-Lambert com
+  ! kappa RGB em 1/m e termo de raio crepuscular com transmitancias.
+  pure function fresnel_agua(cos_theta) result(f)
+    real(dp), intent(in) :: cos_theta
+    real(dp) :: f
+    f = 0.02_dp + 0.98_dp * (1.0_dp - max(0.0_dp, cos_theta))**5
+  end function fresnel_agua
+
+  pure subroutine refracao_snell(d, normal, rt)
+    real(dp), intent(in) :: d(3), normal(3)
+    real(dp), intent(out) :: rt(3)
+    real(dp) :: e, c
+    e = 1.0_dp / 1.333_dp
+    c = -sum(d * normal)
+    rt = e * d + (e * c - sqrt(max(0.0_dp, &
+         1.0_dp - e * e * (1.0_dp - c * c)))) * normal
+  end subroutine refracao_snell
+
+  pure function beer_lambert(kappa, caminho) result(t)
+    real(dp), intent(in) :: kappa, caminho
+    real(dp) :: t
+    t = exp(-kappa * max(0.0_dp, caminho))
+  end function beer_lambert
+
+  ! Um passo da soma do raio crepuscular: zero se a nuvem ou a
+  ! sombra do terreno zerarem a transmitancia ou a visibilidade.
+  pure function passo_raio_crepuscular(t_atm_obs, e_sol, t_atm_sol, &
+                                       t_nuvem, vis, beta_rho_fase, ds) result(l)
+    real(dp), intent(in) :: t_atm_obs, e_sol, t_atm_sol, t_nuvem
+    real(dp), intent(in) :: vis, beta_rho_fase, ds
+    real(dp) :: l
+    l = t_atm_obs * e_sol * t_atm_sol * t_nuvem * vis * beta_rho_fase * ds
+  end function passo_raio_crepuscular
+
+  ! Raios gerais, equacoes de especialista anonimo trazidas por
+  ! Mateus em 2026-12-28: p(t) = o + t d, |d| = 1, t > 0,001 m,
+  ! acerto e o menor t valido. Cada primitiva devolve t = -1 se
+  ! erra. Adaptacao declarada: no EET so terreno e copas de arvore
+  ! entram na sombra da regiao visivel, com aceleracao por chunk e
+  ! cache por hora; caixa, cilindro e triangulo ficam validados
+  ! para casas, postes e malhas quando o mundo tiver objetos.
+  pure function raio_plano(o, d, p0, normal) result(t)
+    real(dp), intent(in) :: o(3), d(3), p0(3), normal(3)
+    real(dp) :: t, denom
+    denom = sum(d * normal)
+    if (abs(denom) < 1.0e-12_dp) then
+      t = -1.0_dp; return
+    end if
+    t = sum((p0 - o) * normal) / denom
+    if (t <= 0.001_dp) t = -1.0_dp
+  end function raio_plano
+
+  pure function raio_caixa(o, d, minimo, maximo) result(t)
+    real(dp), intent(in) :: o(3), d(3), minimo(3), maximo(3)
+    real(dp) :: t, t1, t2, tent, tsai
+    integer :: k
+    tent = -huge(1.0_dp); tsai = huge(1.0_dp)
+    do k = 1, 3
+      if (abs(d(k)) < 1.0e-12_dp) then
+        if (o(k) < minimo(k) .or. o(k) > maximo(k)) then
+          t = -1.0_dp; return
+        end if
+        cycle
+      end if
+      t1 = (minimo(k) - o(k)) / d(k)
+      t2 = (maximo(k) - o(k)) / d(k)
+      tent = max(tent, min(t1, t2))
+      tsai = min(tsai, max(t1, t2))
+    end do
+    if (tsai < max(tent, 0.001_dp)) then
+      t = -1.0_dp
+    else
+      t = max(tent, 0.001_dp)
+    end if
+  end function raio_caixa
+
+  pure function raio_cilindro(o, d, base, eixo, comprimento, raio) result(t)
+    real(dp), intent(in) :: o(3), d(3), base(3), eixo(3)
+    real(dp), intent(in) :: comprimento, raio
+    real(dp) :: t, m(3), dp_(3), mp(3), a, b, c, disc, s
+    m = o - base
+    dp_ = d - sum(d * eixo) * eixo
+    mp = m - sum(m * eixo) * eixo
+    a = sum(dp_ * dp_); b = 2.0_dp * sum(mp * dp_)
+    c = sum(mp * mp) - raio * raio
+    if (a < 1.0e-12_dp) then
+      t = -1.0_dp; return
+    end if
+    disc = b * b - 4.0_dp * a * c
+    if (disc < 0.0_dp) then
+      t = -1.0_dp; return
+    end if
+    t = (-b - sqrt(disc)) / (2.0_dp * a)
+    s = sum((m + t * d) * eixo)
+    if (t <= 0.001_dp .or. s < 0.0_dp .or. s > comprimento) then
+      t = (-b + sqrt(disc)) / (2.0_dp * a)
+      s = sum((m + t * d) * eixo)
+      if (t <= 0.001_dp .or. s < 0.0_dp .or. s > comprimento) t = -1.0_dp
+    end if
+  end function raio_cilindro
+
+  ! Esfera: devolve t de entrada e caminho interno, para a
+  ! transmitancia da folhagem T = exp(-0,5 DAF caminho).
+  pure subroutine raio_esfera(o, d, centro, raio, t, caminho)
+    real(dp), intent(in) :: o(3), d(3), centro(3), raio
+    real(dp), intent(out) :: t, caminho
+    real(dp) :: m(3), b, disc
+    m = o - centro
+    b = sum(m * d)
+    disc = b * b - (sum(m * m) - raio * raio)
+    if (disc < 0.0_dp) then
+      t = -1.0_dp; caminho = 0.0_dp; return
+    end if
+    t = -b - sqrt(disc)
+    caminho = 2.0_dp * sqrt(disc)
+    if (t <= 0.001_dp) then
+      ! Origem dentro da copa: caminho e o que resta ate sair.
+      caminho = max(0.0_dp, -b + sqrt(disc))
+      t = 0.001_dp
+      if (caminho <= 0.0_dp) t = -1.0_dp
+    end if
+  end subroutine raio_esfera
+
+  pure function raio_triangulo(o, d, v0, v1, v2) result(t)
+    real(dp), intent(in) :: o(3), d(3), v0(3), v1(3), v2(3)
+    real(dp) :: t, e1(3), e2(3), pv(3), s(3), q(3), det, u, v
+    e1 = v1 - v0; e2 = v2 - v0
+    pv = [d(2) * e2(3) - d(3) * e2(2), &
+          d(3) * e2(1) - d(1) * e2(3), &
+          d(1) * e2(2) - d(2) * e2(1)]
+    det = sum(e1 * pv)
+    if (abs(det) < 1.0e-12_dp) then
+      t = -1.0_dp; return
+    end if
+    s = o - v0
+    u = sum(s * pv) / det
+    q = [s(2) * e1(3) - s(3) * e1(2), &
+         s(3) * e1(1) - s(1) * e1(3), &
+         s(1) * e1(2) - s(2) * e1(1)]
+    v = sum(d * q) / det
+    t = sum(e2 * q) / det
+    if (u < 0.0_dp .or. v < 0.0_dp .or. u + v > 1.0_dp .or. &
+        t <= 0.001_dp) t = -1.0_dp
+  end function raio_triangulo
+
+  pure function transmitancia_folha(daf, caminho) result(t)
+    real(dp), intent(in) :: daf, caminho
+    real(dp) :: t
+    t = exp(-0.5_dp * daf * max(0.0_dp, caminho))
+  end function transmitancia_folha
+
+  ! Marcha sobre o relevo y = H(x,z) da grade, passo adaptativo
+  ! max(minimo, 0,5 delta) e bisseccao ao cruzar. Coordenadas em
+  ! metros, x leste, y cima, z sul, grade n por n de lado mundo_m.
+  function raio_terreno(o, d, n, mundo_m, height) result(t)
+    real(dp), intent(in) :: o(3), d(3), mundo_m
+    integer, intent(in) :: n
+    real(dp), intent(in) :: height(:)
+    real(dp) :: t, celula, delta, t_ant, px, py, pz, meio
+    integer :: passo, bissec
+    celula = mundo_m / real(n - 1, dp)
+    t = 0.001_dp; t_ant = t
+    do passo = 1, 4096
+      px = o(1) + t * d(1); py = o(2) + t * d(2); pz = o(3) + t * d(3)
+      if (px < 0.0_dp .or. pz < 0.0_dp .or. px > mundo_m .or. &
+          pz > mundo_m) then
+        t = -1.0_dp; return
+      end if
+      delta = py - bilinear_dp(height, n, px / celula, pz / celula)
+      if (delta < 0.0_dp) then
+        do bissec = 1, 40
+          meio = 0.5_dp * (t_ant + t)
+          px = o(1) + meio * d(1); py = o(2) + meio * d(2)
+          pz = o(3) + meio * d(3)
+          if (py - bilinear_dp(height, n, px / celula, pz / celula) &
+              < 0.0_dp) then
+            t = meio
+          else
+            t_ant = meio
+          end if
+        end do
+        t = 0.5_dp * (t_ant + t)
+        return
+      end if
+      t_ant = t
+      t = t + max(0.25_dp * celula, 0.5_dp * delta)
+      if (t > 4.0_dp * mundo_m) then
+        t = -1.0_dp; return
+      end if
+    end do
+    t = -1.0_dp
+  end function raio_terreno
+
+  ! Sombra das copas sobre a grade: multiplica a visibilidade que
+  ! entra pela transmitancia da folhagem de cada copa esferica que
+  ! o raio para o sol atravessa. Arvores em buckets de chunk de
+  ! 64 m, cada celula so testa copas dos chunks ao longo do raio
+  ! ate a distancia em que a copa mais alta ainda oclui. DAF
+  ! declarado de 1,2 por metro. Noite nao muda nada, a visibilidade
+  ! ja e zero da sombra do terreno.
+  subroutine sombra_copas(n, mundo_m, height, mask, n_arv, arv_x, &
+                          arv_y, arv_z, arv_r, sol_elev, sol_azim, &
+                          visibilidade, status)
+    integer(c_int), intent(in) :: n, n_arv
+    real(c_double), intent(in) :: mundo_m
+    real(c_float), intent(in) :: sol_elev, sol_azim
+    type(c_ptr), intent(in) :: height, mask, arv_x, arv_y, arv_z, arv_r
+    type(c_ptr), intent(in) :: visibilidade
+    integer(c_int), intent(out) :: status
+    real(c_float), pointer :: fh(:), fvis(:), fax(:), fay(:), faz(:), far(:)
+    integer(1), pointer :: fm(:)
+    integer, allocatable :: conta(:), inicio(:), ordem(:), cursor(:)
+    integer :: i, j, idx, k, nb, bx, bz, b, passo, n_passos
+    real(dp) :: celula, elev, dir(3), dist_max, altura_max, px, pz
+    real(dp) :: o(3), centro(3), t, caminho, trans
+    real(dp), parameter :: CHUNK_M = 64.0_dp
+    real(dp), parameter :: DAF = 1.2_dp
+    status = 0_c_int
+    if (n <= 1 .or. n_arv < 0) then
+      status = 1_c_int; return
+    end if
+    elev = real(sol_elev, dp)
+    if (elev <= 0.0_dp .or. n_arv == 0) return
+    call c_f_pointer(height, fh, [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(mask, fm, [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(visibilidade, fvis, &
+                     [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(arv_x, fax, [int(n_arv, c_int64_t)])
+    call c_f_pointer(arv_y, fay, [int(n_arv, c_int64_t)])
+    call c_f_pointer(arv_z, faz, [int(n_arv, c_int64_t)])
+    call c_f_pointer(arv_r, far, [int(n_arv, c_int64_t)])
+    nb = max(1, int(mundo_m / CHUNK_M) + 1)
+    allocate(conta(nb * nb), inicio(nb * nb + 1), ordem(n_arv), cursor(nb * nb))
+    conta = 0
+    altura_max = 0.0_dp
+    do k = 1, n_arv
+      bx = min(nb - 1, max(0, int(real(fax(k), dp) / CHUNK_M)))
+      bz = min(nb - 1, max(0, int(real(faz(k), dp) / CHUNK_M)))
+      conta(bz * nb + bx + 1) = conta(bz * nb + bx + 1) + 1
+      ! Altura relativa da copa, nao altitude absoluta do terreno.
+      altura_max = max(altura_max, 3.0_dp * real(far(k), dp))
+    end do
+    inicio(1) = 1
+    do b = 1, nb * nb
+      inicio(b + 1) = inicio(b) + conta(b)
+    end do
+    cursor = inicio(1:nb * nb)
+    do k = 1, n_arv
+      bx = min(nb - 1, max(0, int(real(fax(k), dp) / CHUNK_M)))
+      bz = min(nb - 1, max(0, int(real(faz(k), dp) / CHUNK_M)))
+      b = bz * nb + bx + 1
+      ordem(cursor(b)) = k
+      cursor(b) = cursor(b) + 1
+    end do
+    celula = mundo_m / real(n - 1, dp)
+    dir = [cos(elev) * cos(real(sol_azim, dp)), sin(elev), &
+           cos(elev) * sin(real(sol_azim, dp))]
+    dist_max = altura_max / max(0.05_dp, tan(elev)) + CHUNK_M
+    n_passos = int(dist_max / CHUNK_M) + 1
+    !$omp parallel do schedule(static) collapse(2) &
+    !$omp& private(i, j, idx, k, bx, bz, b, passo, px, pz, o, centro, &
+    !$omp&         t, caminho, trans) &
+    !$omp& if(int(n, c_int64_t) * int(n, c_int64_t) > 16384_c_int64_t)
+    do j = 0, n - 1
+      do i = 0, n - 1
+        idx = j * n + i + 1
+        if (fm(idx) == 0_1 .or. fvis(idx) <= 0.001_c_float) cycle
+        o = [real(i, dp) * celula, real(fh(idx), dp) + 0.05_dp, &
+             real(j, dp) * celula]
+        trans = 1.0_dp
+        do passo = 0, n_passos
+          px = o(1) + dir(1) * real(passo, dp) * CHUNK_M
+          pz = o(3) + dir(3) * real(passo, dp) * CHUNK_M
+          bx = int(px / CHUNK_M); bz = int(pz / CHUNK_M)
+          if (bx < 0 .or. bz < 0 .or. bx >= nb .or. bz >= nb) cycle
+          b = bz * nb + bx + 1
+          do k = inicio(b), inicio(b + 1) - 1
+            centro = [real(fax(ordem(k)), dp), real(fay(ordem(k)), dp), &
+                      real(faz(ordem(k)), dp)]
+            call raio_esfera(o, dir, centro, real(far(ordem(k)), dp), &
+                             t, caminho)
+            if (t > 0.0_dp) &
+              trans = trans * transmitancia_folha(DAF, caminho)
+          end do
+          if (trans < 0.01_dp) exit
+        end do
+        fvis(idx) = real(real(fvis(idx), dp) * trans, c_float)
+      end do
+    end do
+    !$omp end parallel do
+    deallocate(conta, inicio, ordem, cursor)
+  end subroutine sombra_copas
+
+  ! Feixe bloqueado, correcao do especialista: o mesmo termo em
+  ! Esol e no raio crepuscular, Tfeixe = V Vobj Tnuvem. Objeto
+  ! opaco com Vobj = 0 zera a direta exatamente; nuvem com tau
+  ! finito nunca zera, exp(-tau) positivo.
+  pure function transmitancia_feixe(vis_terreno, vis_objeto, t_nuvem) result(t)
+    real(dp), intent(in) :: vis_terreno, vis_objeto, t_nuvem
+    real(dp) :: t
+    t = vis_terreno * vis_objeto * t_nuvem
+  end function transmitancia_feixe
+
+  pure function esol_direto(e_sol, t_atm, vis_terreno, vis_objeto, &
+                            t_nuvem) result(e)
+    real(dp), intent(in) :: e_sol, t_atm, vis_terreno, vis_objeto, t_nuvem
+    real(dp) :: e
+    e = e_sol * t_atm * transmitancia_feixe(vis_terreno, vis_objeto, t_nuvem)
+  end function esol_direto
+
+  pure function transmitancia_nuvem_placa(sigma, caminho_km) result(t)
+    real(dp), intent(in) :: sigma, caminho_km
+    real(dp) :: t
+    t = exp(-sigma * caminho_km)
+  end function transmitancia_nuvem_placa
+
+  ! Caustica corrigida: compara a area horizontal do mesmo feixe
+  ! no fundo entre superficie plana e ondulada sobre o mesmo
+  ! fundo, C = A_plana / A_ondulada, com o raio refratado
+  ! intersectando o fundo a profundidade h. O jacobiano do mapa
+  ! superficie para fundo sai por diferenca finita no gradiente
+  ! da superficie, com a hessiana dada. Superficie plana: C = 1
+  ! exatamente. A energia usa N.s/N.y no lugar de N.s.
+  pure function caustica_fator(grad_eta, hess_eta, profundidade, sol) result(c)
+    real(dp), intent(in) :: grad_eta(2), hess_eta(2,2), profundidade
+    real(dp), intent(in) :: sol(3)
+    real(dp) :: c, jac_plana, jac_ondulada
+    jac_plana = jacobiano_feixe([0.0_dp, 0.0_dp], &
+                                reshape([0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp], [2,2]), &
+                                profundidade, sol)
+    jac_ondulada = jacobiano_feixe(grad_eta, hess_eta, profundidade, sol)
+    if (abs(jac_ondulada) < 1.0e-12_dp) then
+      c = 1.0_dp
+    else
+      c = abs(jac_plana) / abs(jac_ondulada)
+    end if
+  end function caustica_fator
+
+  pure function jacobiano_feixe(grad_eta, hess_eta, profundidade, sol) result(det)
+    real(dp), intent(in) :: grad_eta(2), hess_eta(2,2), profundidade
+    real(dp), intent(in) :: sol(3)
+    real(dp) :: det, eps, mapa_p(2), mapa_m(2), jac(2,2)
+    integer :: k
+    eps = 1.0e-4_dp
+    do k = 1, 2
+      mapa_p = mapa_fundo(grad_eta + eps * hess_eta(:,k), profundidade, sol) &
+               + eps * [merge(1.0_dp, 0.0_dp, k == 1), &
+                        merge(1.0_dp, 0.0_dp, k == 2)]
+      mapa_m = mapa_fundo(grad_eta - eps * hess_eta(:,k), profundidade, sol) &
+               - eps * [merge(1.0_dp, 0.0_dp, k == 1), &
+                        merge(1.0_dp, 0.0_dp, k == 2)]
+      jac(:,k) = (mapa_p - mapa_m) / (2.0_dp * eps)
+    end do
+    det = jac(1,1) * jac(2,2) - jac(1,2) * jac(2,1)
+  end function jacobiano_feixe
+
+  ! Deslocamento horizontal do raio do sol refratado na superficie
+  ! de gradiente dado ate o fundo a profundidade h.
+  pure function mapa_fundo(grad_eta, profundidade, sol) result(desloc)
+    real(dp), intent(in) :: grad_eta(2), profundidade, sol(3)
+    real(dp) :: desloc(2), normal(3), d(3), rt(3), inv
+    inv = 1.0_dp / sqrt(grad_eta(1)**2 + 1.0_dp + grad_eta(2)**2)
+    normal = [-grad_eta(1) * inv, inv, -grad_eta(2) * inv]
+    d = -sol
+    call refracao_snell(d, normal, rt)
+    desloc = rt([1,3]) * profundidade / max(abs(rt(2)), 1.0e-6_dp)
+  end function mapa_fundo
 
 end module ishtar_nucleo
 
@@ -1499,3 +2328,86 @@ function ishtar_gerar_normal_agua(semente, largura, altura_px, tempo, saida) &
   integer(c_int) :: status
   call gerar_normal_agua(semente, largura, altura_px, tempo, saida, status)
 end function ishtar_gerar_normal_agua
+
+function ishtar_sol_posicao(hora, lat_graus, decl_graus, elev, azim) &
+    bind(C, name="ishtar_sol_posicao") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, c_f_pointer
+  use ishtar_nucleo, only: sol_posicao, dp
+  real(c_double), value :: hora, lat_graus, decl_graus
+  type(c_ptr), value :: elev, azim
+  integer(c_int) :: status
+  real(c_double), pointer :: fe, fa
+  real(dp) :: e, a
+  call sol_posicao(real(hora, dp), real(lat_graus, dp), &
+                   real(decl_graus, dp), e, a)
+  call c_f_pointer(elev, fe)
+  call c_f_pointer(azim, fa)
+  fe = real(e, c_double); fa = real(a, c_double)
+  status = 0_c_int
+end function ishtar_sol_posicao
+
+function ishtar_sombra_solar(n, mundo_m, height, mask, sol_elev, &
+                             sol_azim, visibilidade) &
+    bind(C, name="ishtar_sombra_solar") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_float, c_double, c_ptr
+  use ishtar_nucleo, only: sombra_solar
+  integer(c_int), value :: n
+  real(c_double), value :: mundo_m
+  real(c_float), value :: sol_elev, sol_azim
+  type(c_ptr), value :: height, mask, visibilidade
+  integer(c_int) :: status
+  call sombra_solar(n, mundo_m, height, mask, sol_elev, sol_azim, &
+                    visibilidade, status)
+end function ishtar_sombra_solar
+
+function ishtar_fluxo_agua(n, mundo_m, height, river, mask, nivel, &
+                           profundidade, manning, passos, vx, vy, &
+                           h_final, tempo_simulado, cfl_max) &
+    bind(C, name="ishtar_fluxo_agua") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr
+  use ishtar_nucleo, only: fluxo_agua
+  integer(c_int), value :: n, passos
+  real(c_double), value :: mundo_m
+  type(c_ptr), value :: height, river, mask, nivel, profundidade
+  type(c_ptr), value :: manning, vx, vy, h_final, tempo_simulado, cfl_max
+  integer(c_int) :: status
+  call fluxo_agua(n, mundo_m, height, river, mask, nivel, &
+                  profundidade, manning, passos, vx, vy, &
+                  h_final, tempo_simulado, cfl_max, status)
+end function ishtar_fluxo_agua
+
+function ishtar_sombra_copas(n, mundo_m, height, mask, n_arv, arv_x, &
+                             arv_y, arv_z, arv_r, sol_elev, sol_azim, &
+                             visibilidade) &
+    bind(C, name="ishtar_sombra_copas") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_float, c_double, c_ptr
+  use ishtar_nucleo, only: sombra_copas
+  integer(c_int), value :: n, n_arv
+  real(c_double), value :: mundo_m
+  real(c_float), value :: sol_elev, sol_azim
+  type(c_ptr), value :: height, mask, arv_x, arv_y, arv_z, arv_r
+  type(c_ptr), value :: visibilidade
+  integer(c_int) :: status
+  call sombra_copas(n, mundo_m, height, mask, n_arv, arv_x, arv_y, &
+                    arv_z, arv_r, sol_elev, sol_azim, visibilidade, status)
+end function ishtar_sombra_copas
+
+function ishtar_sol_posicao_dia(hora, lat_graus, dia, longitude, &
+                                long_fuso, hora_relogio, elev, azim) &
+    bind(C, name="ishtar_sol_posicao_dia") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, c_f_pointer
+  use ishtar_nucleo, only: sol_posicao_dia, dp
+  real(c_double), value :: hora, lat_graus, longitude, long_fuso
+  integer(c_int), value :: dia, hora_relogio
+  type(c_ptr), value :: elev, azim
+  integer(c_int) :: status
+  real(c_double), pointer :: fe, fa
+  real(dp) :: e, a
+  call sol_posicao_dia(real(hora, dp), real(lat_graus, dp), int(dia), &
+                       real(longitude, dp), real(long_fuso, dp), &
+                       int(hora_relogio), e, a)
+  call c_f_pointer(elev, fe)
+  call c_f_pointer(azim, fa)
+  fe = real(e, c_double); fa = real(a, c_double)
+  status = 0_c_int
+end function ishtar_sol_posicao_dia

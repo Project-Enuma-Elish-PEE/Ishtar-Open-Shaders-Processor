@@ -501,6 +501,313 @@ pub fn superficie_agua(campos: &CamposEnki) -> Result<SuperficieAgua, String> {
     })
 }
 
+
+extern "C" {
+    fn ishtar_sol_posicao(
+        hora: f64,
+        lat_graus: f64,
+        decl_graus: f64,
+        elev: *mut f64,
+        azim: *mut f64,
+    ) -> c_int;
+    fn ishtar_sombra_solar(
+        n: c_int,
+        mundo_m: f64,
+        height: *const c_void,
+        mask: *const c_void,
+        sol_elev: c_float,
+        sol_azim: c_float,
+        visibilidade: *mut c_void,
+    ) -> c_int;
+    fn ishtar_fluxo_agua(
+        n: c_int,
+        mundo_m: f64,
+        height: *const c_void,
+        river: *const c_void,
+        mask: *const c_void,
+        nivel: *const c_void,
+        profundidade: *const c_void,
+        manning: *const c_void,
+        passos: c_int,
+        vx: *mut c_void,
+        vy: *mut c_void,
+        h_final: *mut c_void,
+        tempo_simulado: *mut f64,
+        cfl_max: *mut f64,
+    ) -> c_int;
+    fn ishtar_sol_posicao_dia(
+        hora: f64,
+        lat_graus: f64,
+        dia: c_int,
+        longitude: f64,
+        long_fuso: f64,
+        hora_relogio: c_int,
+        elev: *mut f64,
+        azim: *mut f64,
+    ) -> c_int;
+}
+
+/// Posicao do sol por angulo horario esferico, calculada no Fortran.
+/// Latitude e declinacao em graus sao parametros declarados do mundo,
+/// nao de um lugar real. Convencao: x leste, y da linha j sul, vetor
+/// para o sol (cos elev cos azim, cos elev sin azim, sin elev) em
+/// (x, y, cima). Hora solar local, sem equacao do tempo nem fuso.
+/// Elevacao negativa e noite.
+pub fn sol_posicao(hora: f64, lat_graus: f64, decl_graus: f64) -> (f32, f32) {
+    let (mut elev, mut azim) = (0f64, 0f64);
+    let status = unsafe {
+        ishtar_sol_posicao(hora, lat_graus, decl_graus, &mut elev, &mut azim)
+    };
+    assert_eq!(status, 0, "sol_posicao no nucleo Fortran");
+    (elev as f32, azim as f32)
+}
+
+
+/// Sol por latitude e dia do ano, declinacao pela formula do
+/// especialista. Hora solar por padrao; `hora_relogio` liga a
+/// equacao do tempo com longitude e fuso declarados.
+pub fn sol_posicao_dia(
+    hora: f64,
+    lat_graus: f64,
+    dia: i32,
+    longitude: f64,
+    long_fuso: f64,
+    hora_relogio: bool,
+) -> (f32, f32) {
+    let (mut elev, mut azim) = (0f64, 0f64);
+    let status = unsafe {
+        ishtar_sol_posicao_dia(
+            hora,
+            lat_graus,
+            dia as c_int,
+            longitude,
+            long_fuso,
+            if hora_relogio { 1 } else { 0 },
+            &mut elev,
+            &mut azim,
+        )
+    };
+    assert_eq!(status, 0, "sol_posicao_dia no nucleo Fortran");
+    (elev as f32, azim as f32)
+}
+
+/// Mapa de Manning n(x,z) derivado dos campos disponiveis, regra
+/// declarada com os valores do especialista: vegetacao umida
+/// 0,070, pedra em encosta 0,040, cascalho de rio 0,030, terra
+/// 0,025. Concreto 0,013 fica para objeto construido futuro.
+pub fn mapa_manning(campos: &CamposEnki) -> Vec<f32> {
+    let n = campos.n;
+    let celula = campos.mundo_m / (n - 1) as f64;
+    let mut mapa = vec![0.025f32; n * n];
+    for j in 0..n {
+        for i in 0..n {
+            let k = j * n + i;
+            let i0 = i.saturating_sub(1);
+            let i1 = (i + 1).min(n - 1);
+            let j0 = j.saturating_sub(1);
+            let j1 = (j + 1).min(n - 1);
+            let dhdx = (campos.height[j * n + i1] - campos.height[j * n + i0]) as f64
+                / ((i1 - i0) as f64 * celula);
+            let dhdy = (campos.height[j1 * n + i] - campos.height[j0 * n + i]) as f64
+                / ((j1 - j0) as f64 * celula);
+            let incl = (dhdx * dhdx + dhdy * dhdy).sqrt();
+            mapa[k] = if campos.humid[k] > 0.65 && incl < 0.35 {
+                0.070
+            } else if incl > 0.55 {
+                0.040
+            } else if campos.river[k] > 0.15 {
+                0.030
+            } else {
+                0.025
+            };
+        }
+    }
+    mapa
+}
+
+/// Visibilidade do sol direto por celula, 0 sombra e 1 sol pleno,
+/// oclusao do terreno na regiao inteira dos campos por varredura de
+/// horizonte O(n^2) no Fortran. Fora da regiao nao oclui: sombra
+/// longa vinda de fora pede halo de quem chama. Noite devolve zero.
+pub fn sombra_solar(
+    campos: &CamposEnki,
+    sol_elev: f32,
+    sol_azim: f32,
+) -> Result<Vec<f32>, String> {
+    let nn = conferir_campos(campos)?;
+    let mut vis = vec![0f32; nn];
+    let status = unsafe {
+        ishtar_sombra_solar(
+            campos.n as c_int,
+            campos.mundo_m,
+            campos.height.as_ptr() as *const c_void,
+            campos.mask.as_ptr() as *const c_void,
+            sol_elev,
+            sol_azim,
+            vis.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status != 0 {
+        return Err(format!("nucleo Fortran retornou status {status} na sombra"));
+    }
+    Ok(vis)
+}
+
+
+extern "C" {
+    fn ishtar_sombra_copas(
+        n: c_int,
+        mundo_m: f64,
+        height: *const c_void,
+        mask: *const c_void,
+        n_arv: c_int,
+        arv_x: *const c_void,
+        arv_y: *const c_void,
+        arv_z: *const c_void,
+        arv_r: *const c_void,
+        sol_elev: c_float,
+        sol_azim: c_float,
+        visibilidade: *mut c_void,
+    ) -> c_int;
+}
+
+/// Copa de arvore como esfera para a sombra: centro em metros
+/// (x leste, y cima, z sul) e raio em metros. Quem espalha e o
+/// Enki; aqui a copa so oclui, com transmitancia de folhagem
+/// exp(-0,5 DAF caminho), DAF declarado no nucleo.
+pub struct Copa {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub raio: f32,
+}
+
+/// Multiplica a visibilidade pela sombra das copas, raio esfera
+/// por celula com buckets de chunk de 64 m no Fortran.
+pub fn sombra_copas(
+    campos: &CamposEnki,
+    copas: &[Copa],
+    sol_elev: f32,
+    sol_azim: f32,
+    visibilidade: &mut [f32],
+) -> Result<(), String> {
+    let nn = conferir_campos(campos)?;
+    if visibilidade.len() != nn {
+        return Err("visibilidade com tamanho diferente dos campos".to_string());
+    }
+    if copas.is_empty() {
+        return Ok(());
+    }
+    let (mut ax, mut ay, mut az, mut ar) = (
+        Vec::with_capacity(copas.len()),
+        Vec::with_capacity(copas.len()),
+        Vec::with_capacity(copas.len()),
+        Vec::with_capacity(copas.len()),
+    );
+    for c in copas {
+        ax.push(c.x); ay.push(c.y); az.push(c.z); ar.push(c.raio);
+    }
+    let status = unsafe {
+        ishtar_sombra_copas(
+            campos.n as c_int,
+            campos.mundo_m,
+            campos.height.as_ptr() as *const c_void,
+            campos.mask.as_ptr() as *const c_void,
+            copas.len() as c_int,
+            ax.as_ptr() as *const c_void,
+            ay.as_ptr() as *const c_void,
+            az.as_ptr() as *const c_void,
+            ar.as_ptr() as *const c_void,
+            sol_elev,
+            sol_azim,
+            visibilidade.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status != 0 {
+        return Err(format!("nucleo Fortran retornou status {status} nas copas"));
+    }
+    Ok(())
+}
+
+/// Campo de velocidade da agua da Ishtar em m/s por celula, vx leste
+/// e vy sul, por aguas rasas bem balanceadas no Fortran: estado
+/// (h, hu, hw), reconstrucao hidrostatica, fluxo de Rusanov, CFL 0,4
+/// e atrito de Manning n = 0,03, equacoes de especialista anonimo
+/// trazidas por Mateus. Lago parado sobre fundo irregular se mantem
+/// parado, rio escoa morro abaixo, terra seca zero. Sem fonte de
+/// entrada, o rio drena no tempo simulado; passos pelo orcamento da
+/// regiao, com teto de trabalho por chamada.
+pub struct FluxoAgua {
+    pub vx: Vec<f32>,
+    pub vy: Vec<f32>,
+    /// Profundidade no fim dos passos e diagnosticos do criterio
+    /// do especialista: tempo simulado e CFL maximo medido.
+    pub profundidade_final: Vec<f32>,
+    pub tempo_simulado: f64,
+    pub cfl_max: f64,
+}
+
+impl FluxoAgua {
+    pub fn velocidade(&self, k: usize) -> f32 {
+        (self.vx[k] * self.vx[k] + self.vy[k] * self.vy[k]).sqrt()
+    }
+    pub fn maxima(&self) -> f32 {
+        (0..self.vx.len()).map(|k| self.velocidade(k)).fold(0.0, f32::max)
+    }
+    pub fn media_molhada(&self, profundidade: &[f32]) -> f32 {
+        let (mut soma, mut conta) = (0f64, 0usize);
+        for k in 0..self.vx.len() {
+            if profundidade.get(k).copied().unwrap_or(0.0) > 0.05 {
+                soma += self.velocidade(k) as f64;
+                conta += 1;
+            }
+        }
+        if conta == 0 { 0.0 } else { (soma / conta as f64) as f32 }
+    }
+}
+
+pub fn fluxo_agua(
+    campos: &CamposEnki,
+    superficie: &SuperficieAgua,
+) -> Result<FluxoAgua, String> {
+    let nn = conferir_campos(campos)?;
+    if superficie.nivel.len() != nn || superficie.profundidade.len() != nn {
+        return Err("superficie com tamanho diferente dos campos".to_string());
+    }
+    // Orcamento de trabalho: no maximo cerca de 3 milhoes de
+    // celula-passo por chamada, para mundo grande nao travar a
+    // janela. Regiao de streaming entra com grade menor e ganha
+    // mais passos pelo mesmo teto.
+    let passos = (3_000_000usize / nn.max(1)).clamp(6, 48) as c_int;
+    let manning = mapa_manning(campos);
+    let (mut vx, mut vy) = (vec![0f32; nn], vec![0f32; nn]);
+    let mut profundidade_final = vec![0f32; nn];
+    let mut tempo_simulado = 0f64;
+    let mut cfl_max = 0f64;
+    let status = unsafe {
+        ishtar_fluxo_agua(
+            campos.n as c_int,
+            campos.mundo_m,
+            campos.height.as_ptr() as *const c_void,
+            campos.river.as_ptr() as *const c_void,
+            campos.mask.as_ptr() as *const c_void,
+            superficie.nivel.as_ptr() as *const c_void,
+            superficie.profundidade.as_ptr() as *const c_void,
+            manning.as_ptr() as *const c_void,
+            passos,
+            vx.as_mut_ptr() as *mut c_void,
+            vy.as_mut_ptr() as *mut c_void,
+            profundidade_final.as_mut_ptr() as *mut c_void,
+            &mut tempo_simulado,
+            &mut cfl_max,
+        )
+    };
+    if status != 0 {
+        return Err(format!("nucleo Fortran retornou status {status} no fluxo"));
+    }
+    Ok(FluxoAgua { vx, vy, profundidade_final, tempo_simulado, cfl_max })
+}
+
 /// Mapa de normais da agua da Ishtar, RGBA8 com normal codificada em
 /// RGB, do gradiente analitico das ondas com dispersao. E a normal
 /// que a superficie 3D do EET usa, junto da textura de cor da agua.
@@ -548,6 +855,26 @@ pub fn gerar_campos(
     sol_elev: f32,
     sol_azim: f32,
 ) -> Result<Textura, String> {
+    gerar_campos_modo(campos, if iluminar { 1 } else { 0 }, sol_elev, sol_azim)
+}
+
+/// Tipo iluminado sem a sombra do terreno do nucleo, para quem
+/// aplica a visibilidade completa, terreno mais copas, por fora
+/// sem contar a sombra duas vezes.
+pub fn gerar_campos_sem_sombra(
+    campos: &CamposEnki,
+    sol_elev: f32,
+    sol_azim: f32,
+) -> Result<Textura, String> {
+    gerar_campos_modo(campos, 2, sol_elev, sol_azim)
+}
+
+fn gerar_campos_modo(
+    campos: &CamposEnki,
+    iluminar: c_int,
+    sol_elev: f32,
+    sol_azim: f32,
+) -> Result<Textura, String> {
     let nn = conferir_campos(campos)?;
     let inicio = Instant::now();
     let mut rgba = vec![0u8; nn * 4];
@@ -561,7 +888,7 @@ pub fn gerar_campos(
             campos.temp.as_ptr() as *const c_void,
             campos.humid.as_ptr() as *const c_void,
             campos.mask.as_ptr() as *const c_void,
-            if iluminar { 1 } else { 0 },
+            iluminar,
             sol_elev,
             sol_azim,
             rgba.as_mut_ptr() as *mut c_void,
@@ -572,7 +899,7 @@ pub fn gerar_campos(
     }
     Ok(Textura {
         pedido: Pedido {
-            tipo: if iluminar {
+            tipo: if iluminar != 0 {
                 Tipo::Iluminacao
             } else {
                 Tipo::Classificacao
