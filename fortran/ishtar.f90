@@ -684,9 +684,6 @@ contains
     integer :: ruido, perfil, nseg, k, i, ordem
     call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
     call segmentos_camada(origem, d, zb, zt, seg, nseg)
-    ! Profundidade optica do observador ate o topo na direcao da vista:
-    ! constante no raio, sai do laco de passos.
-    call tau_lut(OBS_ALT, d(2), tau_obs)
     ln = 0.0_dp; tn = 1.0_dp
     pn = fase_nuvem(mu)
     do k = 1, nseg
@@ -705,7 +702,7 @@ contains
         if (vis > 0.0_dp) then
           call transmitancia_lut(h, dot_product(ponto, s) / &
                                  sqrt(dot_product(ponto, ponto)), trans_sol)
-          tau_s = tau_nuvem_sol(ponto, s, genero, semente, tempo)
+          tau_s = tau_nuvem_sol(ponto, s, genero, semente, tempo, sigma_ext)
           luz = 0.0_dp
           do ordem = 0, 2
             luz = luz + E_SOL * trans_sol * vis * (0.5_dp**ordem) * pn * &
@@ -718,6 +715,7 @@ contains
         ! Tatm(O,P): profundidade optica do observador ate o topo na
         ! direcao da vista menos a do ponto ate o topo na mesma
         ! direcao, as duas pela tabela. E a integral no trecho O a P.
+        call tau_lut(OBS_ALT, d(2), tau_obs)
         call tau_lut(h, dot_product(ponto, d) / &
                      sqrt(dot_product(ponto, ponto)), tau_ponto)
         trans_vista = exp(-max(0.0_dp, tau_obs - tau_ponto))
@@ -731,17 +729,16 @@ contains
   end subroutine integrar_nuvem
 
   ! Integral de sigma_ext do ponto ate sair da camada na direcao do
-  ! Sol, quadratura do ponto medio por segmento: uma avaliacao nova
-  ! por segmento em vez de duas ou tres, corte de custo declarado na
-  ! marcha de sombra. Para camadas finas o erro fica na escala do
-  ! passo de nuvem, medido contra a referencia no validar.sh.
-  function tau_nuvem_sol(ponto, s, genero, semente, tempo) &
+  ! Sol, quadratura de Simpson por segmento reaproveitando a
+  ! densidade ja calculada no ponto: duas avaliacoes novas por
+  ! segmento em vez de marchar a camada inteira de novo.
+  function tau_nuvem_sol(ponto, s, genero, semente, tempo, sigma_ponto) &
       result(tau_s)
-    real(dp), intent(in) :: ponto(3), s(3), tempo
+    real(dp), intent(in) :: ponto(3), s(3), tempo, sigma_ponto
     integer, intent(in) :: genero
     integer(c_int64_t), intent(in) :: semente
     real(dp) :: tau_s, zb, zt, sigma, cobertura, escala(3), seg(2, 2)
-    real(dp) :: p(3), h, rho, sigma_meio, comprimento
+    real(dp) :: p(3), h, rho, sigma_meio, sigma_fim, comprimento, sigma_ini
     integer :: ruido, perfil, nseg, k
     call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
     call segmentos_camada(ponto, s, zb, zt, seg, nseg)
@@ -753,7 +750,21 @@ contains
       h = sqrt(dot_product(p, p)) - R_TERRA
       call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
                            rho, sigma_meio)
-      tau_s = tau_s + comprimento * sigma_meio
+      p = ponto + seg(2, k) * s
+      h = sqrt(dot_product(p, p)) - R_TERRA
+      call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
+                           rho, sigma_fim)
+      if (k == 1 .and. seg(1, k) <= 0.0_dp) then
+        tau_s = tau_s + comprimento * &
+          (sigma_ponto + 4.0_dp * sigma_meio + sigma_fim) / 6.0_dp
+      else
+        p = ponto + seg(1, k) * s
+        h = sqrt(dot_product(p, p)) - R_TERRA
+        call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
+                             rho, sigma_ini)
+        tau_s = tau_s + comprimento * &
+          (sigma_ini + 4.0_dp * sigma_meio + sigma_fim) / 6.0_dp
+      end if
     end do
   end function tau_nuvem_sol
 
@@ -920,11 +931,6 @@ contains
     zenite = [0.0_dp, 1.0_dp, 0.0_dp]
     call radiancia_ceu(zenite, sol, 0, semente, t_s, 32, 1, rad_zenite)
     ceu_ref = [tom(rad_zenite(1)), tom(rad_zenite(2)), tom(rad_zenite(3))]
-    if (tipo == TIPO_CEU) then
-      call gerar_ceu(largura, altura_px, t_s, elev_s, azim_s, int(genero), &
-                     semente, rad_zenite, px)
-      return
-    end if
     call preparar_ondas(semente, comp_m, comp_n, comp_amp, comp_fase, &
                         comp_omega, comp_kx, comp_ky)
     !$omp parallel do schedule(static) collapse(2) &
@@ -935,6 +941,8 @@ contains
         v = real(y, dp) / real(altura_px, dp)
         u = real(x, dp) / real(largura, dp)
         select case (tipo)
+        case (TIPO_CEU)
+          call pixel_ceu(x, y, largura, altura_px, t_s, elev_s, azim_s, int(genero), semente, rad_zenite, r, g, b)
         case (TIPO_AGUA)
           call pixel_agua(u, v, t_s, lx, ly, lz, semente, comp_m, comp_n, &
                           comp_amp, comp_fase, comp_omega, comp_kx, comp_ky, &
@@ -956,89 +964,6 @@ contains
     end do
     !$omp end parallel do
   end subroutine gerar
-
-  ! Panorama de ceu: a atmosfera e a nuvem sao de baixa frequencia no
-  ! equiretangular, entao pedidos a partir de 512x256 sao calculados em
-  ! metade de cada eixo e ampliados por bilinear periodico no azimute.
-  ! A borda do horizonte e o sol continuam no mesmo lugar; o custo cai
-  ! por quatro. Pedidos menores (preview 192x96) ficam em resolucao
-  ! cheia.
-  subroutine gerar_ceu(largura, altura_px, tempo, elev_s, azim_s, genero, &
-                       semente, rad_zenite, px)
-    integer, intent(in) :: largura, altura_px, genero
-    real(dp), intent(in) :: tempo, elev_s, azim_s, rad_zenite(3)
-    integer(c_int64_t), intent(in) :: semente
-    integer(1), pointer, intent(inout) :: px(:)
-    integer :: lw, lh, x, y, i
-    real(dp) :: r, g, b
-    integer(1), allocatable :: buf(:)
-    lw = largura; lh = altura_px
-    if (largura >= 512 .and. altura_px >= 256) then
-      lw = max(2, (largura + 1) / 2)
-      lh = max(2, (altura_px + 1) / 2)
-    end if
-    allocate(buf(int(lw, c_int64_t) * int(lh, c_int64_t) * 4_c_int64_t))
-    !$omp parallel do schedule(static) collapse(2) private(x, y, r, g, b, i) &
-    !$omp& if(int(lw, c_int64_t) * int(lh, c_int64_t) > 16384_c_int64_t)
-    do y = 0, lh - 1
-      do x = 0, lw - 1
-        call pixel_ceu(x, y, lw, lh, tempo, elev_s, azim_s, genero, semente, &
-                       rad_zenite, r, g, b)
-        i = (y * lw + x) * 4
-        buf(i + 1) = int(limitar(r) * 255.0_dp, 1)
-        buf(i + 2) = int(limitar(g) * 255.0_dp, 1)
-        buf(i + 3) = int(limitar(b) * 255.0_dp, 1)
-        buf(i + 4) = -1_1
-      end do
-    end do
-    !$omp end parallel do
-    if (lw == largura .and. lh == altura_px) then
-      px(1:size(buf)) = buf
-    else
-      call ampliar_ceu(buf, lw, lh, px, largura, altura_px)
-    end if
-    deallocate(buf)
-  end subroutine gerar_ceu
-
-  ! Bilinear RGBA8 com borda horizontal periodica (emenda do panorama).
-  subroutine ampliar_ceu(origem, lw, lh, destino, w, h)
-    integer, intent(in) :: lw, lh, w, h
-    integer(1), intent(in) :: origem(:)
-    integer(1), pointer, intent(inout) :: destino(:)
-    integer :: x, y, x0, x1, y0, y1, c
-    real(dp) :: sx, sy, fx, fy, w00, w10, w01, w11, valor
-    do y = 0, h - 1
-      sy = (real(y, dp) + 0.5_dp) * real(lh, dp) / real(h, dp) - 0.5_dp
-      y0 = int(floor(sy))
-      fy = sy - real(y0, dp)
-      if (y0 < 0) then
-        y0 = 0; fy = 0.0_dp
-      end if
-      y1 = min(lh - 1, y0 + 1)
-      if (y0 > lh - 1) then
-        y0 = lh - 1; y1 = lh - 1; fy = 0.0_dp
-      end if
-      do x = 0, w - 1
-        sx = (real(x, dp) + 0.5_dp) * real(lw, dp) / real(w, dp) - 0.5_dp
-        x0 = int(floor(sx))
-        fx = sx - real(x0, dp)
-        x1 = modulo(x0 + 1, lw)
-        x0 = modulo(x0, lw)
-        w00 = (1.0_dp - fx) * (1.0_dp - fy)
-        w10 = fx * (1.0_dp - fy)
-        w01 = (1.0_dp - fx) * fy
-        w11 = fx * fy
-        do c = 1, 3
-          valor = real(origem((y0 * lw + x0) * 4 + c), dp) * w00 + &
-                  real(origem((y0 * lw + x1) * 4 + c), dp) * w10 + &
-                  real(origem((y1 * lw + x0) * 4 + c), dp) * w01 + &
-                  real(origem((y1 * lw + x1) * 4 + c), dp) * w11
-          destino((y * w + x) * 4 + c) = int(valor + 0.5_dp, 1)
-        end do
-        destino((y * w + x) * 4 + 4) = -1_1
-      end do
-    end do
-  end subroutine ampliar_ceu
 
   subroutine pixel_ceu(x, y, largura, altura_px, tempo, elev_s, azim_s, &
                        genero, semente, rad_zenite, r, g, b)
@@ -1065,7 +990,7 @@ contains
     end if
     block
       integer, parameter :: PASSOS_GENERO(10) = &
-        [8, 12, 8, 12, 10, 8, 12, 8, 12, 12]
+        [16, 32, 16, 32, 24, 16, 32, 16, 32, 32]
       integer :: passos_nuvem
       passos_nuvem = 1
       if (genero >= 1 .and. genero <= N_GENEROS) &
