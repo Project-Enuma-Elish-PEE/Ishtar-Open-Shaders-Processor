@@ -832,6 +832,103 @@ program validacao
     call checar("cenario frente estratiforme coexistindo", e1, 0.0_dp)
   end block
 
+  ! Correcoes dos amigos especialistas, 2026-12-29, credito
+  ! generico: jitter azul, acumulacao, fase por ordem e topo
+  ! convectivo pelo perfil simples.
+  block
+    real(dp) :: e1, azul, media, soma_amostras
+    integer :: quadro, ordem
+    ! Azul deterministico em [0,1), vizinhos diferentes.
+    e1 = 0.0_dp
+    do j = 0, 63
+      do i = 0, 63
+        azul = ruido_azul_pixel(i, j)
+        if (azul < 0.0_dp .or. azul >= 1.0_dp) e1 = e1 + 1.0_dp
+        if (azul /= ruido_azul_pixel(i, j)) e1 = e1 + 1.0_dp
+        if (azul == ruido_azul_pixel(i + 1, j)) e1 = e1 + 1.0_dp
+      end do
+    end do
+    call checar("ruido azul deterministico em [0,1)", e1, 0.0_dp)
+    ! Jitter frac(azul + 0,618034 quadro) em [0,1) e sem
+    ! repetir nos 12 quadros do teto de acumulacao.
+    e1 = 0.0_dp
+    do quadro = 0, 11
+      azul = jitter_quadro(0.25_dp, quadro)
+      if (azul < 0.0_dp .or. azul >= 1.0_dp) e1 = e1 + 1.0_dp
+      do i = quadro + 1, 11
+        if (abs(azul - jitter_quadro(0.25_dp, i)) < 1.0e-9_dp) &
+          e1 = e1 + 1.0_dp
+      end do
+    end do
+    e1 = e1 + abs(jitter_quadro(0.25_dp, 1) - 0.868034_dp)
+    call checar("jitter azul sequencia aurea sem repetir", e1, 1.0e-9_dp)
+    ! Media corrida L = L_ant + (L_novo - L_ant)/N igual a
+    ! media aritmetica das amostras, teto N da acumulacao.
+    media = 0.0_dp; soma_amostras = 0.0_dp
+    do quadro = 1, 12
+      azul = real(quadro * quadro, dp)
+      soma_amostras = soma_amostras + azul
+      if (quadro == 1) then
+        media = azul
+      else
+        media = acumular_temporal(media, azul, quadro)
+      end if
+    end do
+    e1 = abs(media - soma_amostras / 12.0_dp)
+    e1 = e1 + abs(real(amostras_acumulacao(0.99_dp), dp) - 12.0_dp)
+    e1 = e1 + abs(real(amostras_acumulacao(0.92_dp), dp) - 8.0_dp)
+    e1 = e1 + abs(real(amostras_acumulacao(0.50_dp), dp) - 1.0_dp)
+    write(*,'(a,f10.6)') "  media acumulada 12 amostras: ", media
+    call checar("acumulacao temporal igual a media, teto 12", &
+                e1, 1.0e-12_dp)
+    ! Fase por ordem g_n = 0,8 * 0,5^n: integral 1 em cada
+    ! ordem, ordem 0 igual a fase anterior e pico para frente
+    ! caindo com a ordem, isotropizacao.
+    e1 = abs(fase_nuvem_ordem(0.37_dp, 0) - fase_nuvem(0.37_dp))
+    do ordem = 0, 2
+      soma = 0.0_dp; dmu = 2.0_dp / 400000.0_dp
+      do i = 0, 400000
+        mu = -1.0_dp + real(i, dp) * dmu
+        soma = soma + fase_nuvem_ordem(mu, ordem) * &
+               peso_simpson(i, 400000)
+      end do
+      soma = 2.0_dp * PI * soma * dmu / 3.0_dp
+      write(*,'(a,i0,a,es14.6,a,f10.6)') "  fase ordem ", ordem, &
+        " integral ", soma, " pico mu=1 ", fase_nuvem_ordem(1.0_dp, ordem)
+      e1 = max(e1, abs(soma - 1.0_dp))
+    end do
+    if (.not. (fase_nuvem_ordem(1.0_dp, 0) > &
+               fase_nuvem_ordem(1.0_dp, 1) .and. &
+               fase_nuvem_ordem(1.0_dp, 1) > &
+               fase_nuvem_ordem(1.0_dp, 2))) e1 = e1 + 1.0_dp
+    call checar("fase por ordem normalizada e isotropizando", &
+                e1, 1.0e-7_dp)
+    ! Topo convectivo, casos analiticos calculados a mao:
+    ! Gamma 4 e zLCL 1 km: 1 + 5,8/2 = 3,9 km.
+    ! Gamma 5 e zLCL 0,5 km: 0,5 + 4,8*0,5/1 = 2,9 km.
+    ! Gamma 7,5 maior que 6: parcela nao para, teto 15 km.
+    ! Inversao a 3 km limita cruzamento de 3,9 km.
+    ! zLCL 16 km acima do teto devolve o teto, sem absurdo.
+    e1 = abs(topo_convectivo_km(1.0_dp, 4.0_dp, 0.0_dp, 15.0_dp) &
+             - 3.9_dp)
+    e1 = e1 + abs(topo_convectivo_km(0.5_dp, 5.0_dp, 0.0_dp, &
+                                     15.0_dp) - 2.9_dp)
+    e1 = e1 + abs(topo_convectivo_km(0.5_dp, 7.5_dp, 0.0_dp, &
+                                     15.0_dp) - 15.0_dp)
+    e1 = e1 + abs(topo_convectivo_km(1.0_dp, 4.0_dp, 3.0_dp, &
+                                     15.0_dp) - 3.0_dp)
+    e1 = e1 + abs(topo_convectivo_km(16.0_dp, 4.0_dp, 0.0_dp, &
+                                     15.0_dp) - 15.0_dp)
+    e1 = e1 + abs(topo_convectivo_km(1.0_dp, 6.0_dp, 0.0_dp, &
+                                     12.0_dp) - 12.0_dp)
+    write(*,'(a,3f8.3)') "  topos Gamma4, Gamma7,5, inversao km: ", &
+      topo_convectivo_km(1.0_dp, 4.0_dp, 0.0_dp, 15.0_dp), &
+      topo_convectivo_km(0.5_dp, 7.5_dp, 0.0_dp, 15.0_dp), &
+      topo_convectivo_km(1.0_dp, 4.0_dp, 3.0_dp, 15.0_dp)
+    call checar("topo Cu Cb perfil simples casos analiticos", &
+                e1, 1.0e-12_dp)
+  end block
+
   if (falhas == 0) then
     write(*,'(a)') "validacao: tudo passou"
   else

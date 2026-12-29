@@ -125,7 +125,7 @@ Fase e iluminacao da nuvem:
 
 ```
 HG(g) = (1-g^2) / (4 pi (1+g^2-2g mu)^1,5)
-Pn = 0,7 HG(0,8) + 0,3 HG(-0,3)
+Pn_n = 0,7 HG(0,8 * 0,5^n) + 0,3 HG(-0,3 * 0,5^n), ordem n
 tau_s = integral de sigma_ext do ponto ate o Sol
 luz = E Tatm(P,Sol) V soma n=0..2 de 0,5^n Pn exp(-0,5^n tau_s)
 amb = Lzenite (0,5 + 0,5 u)
@@ -382,9 +382,8 @@ maior que 0,7 sem subida forte. Estratos usam Cbase. Tau: Cu
 
 Adaptacoes declaradas: estavel e Gamma menor ou igual a 6 na
 camada, 5 embaixo para stratus; umido do Ns e UR maior que 0,85
-nas duas camadas; topo do Cu e zLCL mais 1,5 km e do Cb e zLCL
-mais 3 km mais CAPE/500 limitado a 12 km, sem sondagem de parcela
-completa; integracao de cima para baixo com passos por genero de
+nas duas camadas; topo do Cu e do Cb pelo perfil simples da parcela
+da secao de granulacao e topo convectivo, sem sondagem completa; integracao de cima para baixo com passos por genero de
 8 a 24 no modo tempo; tau_s do Sol so do proprio genero. Jitter
 do raio, oitava menor que o pixel fora, peso do Worley caindo com
 a pegada e stratocumulus com mais 1-Worley sao realizacao de
@@ -394,6 +393,73 @@ Numeros medidos na validacao e no smoke estao no README, secao
 0.8.0. Perguntas para os amigos e para a Haruna: calibracao dos
 limiares, topo convectivo por parcela, sombra entre generos e
 nivel de precisao exigido.
+
+## Granulacao perto do Sol, topo convectivo e METAR
+
+Correcoes dos amigos especialistas trazidas por Mateus em
+2026-12-29, credito generico sem identificacao.
+
+```
+jitter = frac(azul(pixel) + 0,618034 quadro)
+L = L_ant + (L_novo - L_ant)/N
+g_n = 0,8 * 0,5^n
+Pn_n = 0,7 HG(g_n) + 0,3 HG(-0,3 * 0,5^n)
+Tamb(z) = Ts - Gamma z
+Tp(z) = Ts - 9,8 z ate zLCL, Tp(zLCL) - 6 (z - zLCL) acima
+z_topo = zLCL + (9,8 - Gamma) zLCL / (6 - Gamma), Gamma < 6
+```
+
+Adaptacoes declaradas: `azul(pixel)` e o gradiente
+entrelacado de Jimenez, espectro azul aproximado
+deterministico sem tabela. Panorama estatico em cache nao
+tem quadro seguinte nem reprojecao viavel, entao a
+acumulacao e o equivalente deterministico por multiplas
+amostras com a mesma sequencia de jitter e a mesma media
+corrida, N igual a 8 com mu maior ou igual a 0,90 e 12 com
+mu maior ou igual a 0,97, teto declarado dentro de 8 a 16.
+Amplitude do jitter em rampa de 0,15 do passo longe do Sol
+a passo inteiro dentro da regiao acumulada, porque amostra
+unica azul ditheriza em xadrez, medido. Passos de vista um
+quarto a mais entre mu 0,8 e 0,9 e tres quartos por amostra
+dentro da acumulacao. Tau ate o Sol com dois subsegmentos
+de Simpson em todo o ceu, tres com mu maior ou igual a
+0,97, e um so quando sigma do ponto vezes extensao do
+segmento fica abaixo de 0,3. Subdivisao so perto do Sol
+desenhava circulo de fronteira, porque um Simpson so
+superestima o tau e escurece: a correcao vale no ceu
+inteiro. Pesos 0,7 e 0,3 da fase ficam e o lobulo traseiro
+isotropiza na mesma razao do dianteiro, integral 1 por
+ordem conferida na validacao.
+
+Topo convectivo: Gamma da camada media, Cu limitado a
+2,5 km da tabela do genero, Cb ate a tropopausa de cerca
+de 15 km quando Gamma maior ou igual a 6. Inversao com
+altura limita na funcao `topo_convectivo_km`, mas a entrada
+do tempo ainda traz inversao sim ou nao sem altura, entao
+esse limite nao entra no preset ainda. Excesso da parcela
+no zLCL de (9,8 - Gamma) zLCL e hipotese do perfil simples
+como passado, declarada para auditoria dos especialistas:
+sem excesso, com o mesmo Ts dos dois lados, a parcela
+chegaria fria ao zLCL e o cruzamento pedido nao existiria.
+6 K/km umido e media aproximada, nao sondagem completa.
+
+Granulacao medida no README, secao 0.9.0, com metodo,
+cenario, regiao e numeros antes e depois. Tempos por
+preset antes e depois na mesma secao.
+
+Calibracao METAR em `ferramentas/calibracao_metar.py` com
+dados reais do Iowa Environmental Mesonet, SBKP Viracopos
+Campinas SP, 2026-12-18 a 2026-12-28 UTC, ajuste de
+2026-12-18 a 2026-12-23 com 153 observacoes e conferencia
+de 2026-12-24 a 2026-12-28 com 128, sem vazamento.
+Cobertura alvo por pontos medios em oitavos, FEW 1,5/8,
+SCT 3,5/8, BKN 6/8 e OVC 1, CAVOK e NSC como cobertura
+significativa zero declarada. UR derivada por Magnus,
+zLCL igual a 125 (T - Td). Numeros e candidatos nao
+promovidos no README, secao 0.9.0. Limite de um aeroporto
+em 11 dias de verao convectivo e de METAR de superficie
+sem perfil vertical: URc medio e alto, Gamma, CAPE, subida
+e inversao nao sao identificaveis nessa fonte.
 
 ## O que a Haruna provavelmente vai querer mudar
 

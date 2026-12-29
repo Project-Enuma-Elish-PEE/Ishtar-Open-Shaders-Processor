@@ -54,6 +54,8 @@ module ishtar_nucleo
   public :: ponto_orvalho, base_convectiva_m, cobertura_base
   public :: transicao_cobertura, tau_genero, definir_tempo_atm
   public :: cobertura_estado, deslocamento_estado
+  public :: ruido_azul_pixel, jitter_quadro, acumular_temporal
+  public :: fase_nuvem_ordem, topo_convectivo_km, amostras_acumulacao
   public :: N_GENEROS
   public :: dp
 
@@ -311,8 +313,81 @@ contains
   pure function fase_nuvem(mu) result(p)
     real(dp), intent(in) :: mu
     real(dp) :: p
-    p = 0.7_dp * fase_hg(mu, 0.8_dp) + 0.3_dp * fase_hg(mu, -0.3_dp)
+    p = fase_nuvem_ordem(mu, 0)
   end function fase_nuvem
+
+  ! Fase por ordem de espalhamento, correcao dos amigos
+  ! especialistas trazida por Mateus em 2026-12-29, credito
+  ! generico: g_n = 0,8 * 0,5^n. Cada ordem espalha mais
+  ! isotropico que a anterior. Os pesos 0,7 e 0,3 da fase
+  ! original ficam, e o lobulo traseiro isotropiza na mesma
+  ! razao, -0,3 * 0,5^n, para a integral continuar 1 em cada
+  ! ordem. A ordem 0 reproduz a fase anterior exatamente.
+  pure function fase_nuvem_ordem(mu, ordem) result(p)
+    real(dp), intent(in) :: mu
+    integer, intent(in) :: ordem
+    real(dp) :: p, metade
+    metade = 0.5_dp**max(0, ordem)
+    p = 0.7_dp * fase_hg(mu, 0.8_dp * metade) + &
+        0.3_dp * fase_hg(mu, -0.3_dp * metade)
+  end function fase_nuvem_ordem
+
+  ! Ruido azul deterministico por pixel, gradiente entrelacado
+  ! de Jimenez: espectro azul aproximado, vizinhos com valores
+  ! bem espalhados, sem tabela e sem rand. E a realizacao de
+  ! azul(pixel) da correcao dos especialistas; a formula do
+  ! jitter e a deles.
+  pure function ruido_azul_pixel(x, y) result(v)
+    integer, intent(in) :: x, y
+    real(dp) :: v, t
+    t = 0.06711056_dp * real(x, dp) + 0.00583715_dp * real(y, dp)
+    t = t - floor(t)
+    v = 52.9829189_dp * t
+    v = v - floor(v)
+  end function ruido_azul_pixel
+
+  ! jitter = frac(azul(pixel) + 0,618034 * quadro), sequencia
+  ! de baixa discrepancia na razao aurea: quadros seguidos, ou
+  ! amostras seguidas do panorama estatico, cobrem o passo sem
+  ! repetir o mesmo deslocamento.
+  pure function jitter_quadro(azul, quadro) result(j)
+    real(dp), intent(in) :: azul
+    integer, intent(in) :: quadro
+    real(dp) :: j
+    j = azul + 0.618034_dp * real(max(0, quadro), dp)
+    j = j - floor(j)
+  end function jitter_quadro
+
+  ! Acumulacao temporal L = L_ant + (L_novo - L_ant)/N, N
+  ! quadros ou amostras acumulados. No panorama estatico em
+  ! cache nao ha quadro seguinte nem reprojecao viavel, entao
+  ! o equivalente deterministico e a mesma media corrida sobre
+  ! N amostras com a sequencia de jitter acima, so perto do
+  ! Sol, onde a fase para frente amplifica a granulacao. O
+  ! teto e N igual a 12, dentro da faixa de 8 a 16 pedida,
+  ! para nao borrar nuvem em movimento num uso por quadro
+  ! futuro com reprojecao.
+  pure function acumular_temporal(l_ant, l_novo, n) result(l)
+    real(dp), intent(in) :: l_ant, l_novo
+    integer, intent(in) :: n
+    real(dp) :: l
+    l = l_ant + (l_novo - l_ant) / real(max(1, n), dp)
+  end function acumular_temporal
+
+  ! Quantas amostras acumuladas perto do Sol, pelo cosseno mu
+  ! entre vista e Sol. Longe do Sol uma amostra so, como
+  ! antes, para o custo ficar onde a granulacao mora.
+  pure function amostras_acumulacao(mu) result(n)
+    real(dp), intent(in) :: mu
+    integer :: n
+    if (mu >= 0.97_dp) then
+      n = 12
+    else if (mu >= 0.90_dp) then
+      n = 8
+    else
+      n = 1
+    end if
+  end function amostras_acumulacao
 
   pure function sombra_terra(ponto, sol) result(v)
     real(dp), intent(in) :: ponto(3), sol(3)
@@ -431,6 +506,45 @@ contains
     end if
   end function cobertura_base
 
+  ! Topo de Cu e Cb pelo perfil simples dos especialistas,
+  ! z em km, temperaturas em graus C:
+  !   Tamb(z) = Ts - Gamma z
+  !   Tp(z) = Ts - 9,8 z ate zLCL
+  !   Tp(z) = Tp(zLCL) - 6 (z - zLCL) acima
+  ! Topo e o primeiro z maior que zLCL com Tp menor que Tamb.
+  ! No perfil como passado, a parcela chega ao zLCL com
+  ! excesso de (9,8 - Gamma) zLCL sobre o ambiente e acima
+  ! dele o excesso cai a (6 - Gamma) por km, entao o
+  ! cruzamento e fechado:
+  !   z_topo = zLCL + (9,8 - Gamma) zLCL / (6 - Gamma), Gamma < 6
+  ! Esse excesso na base e a hipotese do perfil simples,
+  ! declarada para auditoria: com o mesmo Ts dos dois lados
+  ! sem excesso, a parcela ja chegaria fria ao zLCL. Gamma
+  ! constante maior ou igual a 6: a parcela nunca para nesse
+  ! perfil, e o topo bate no limite, inversao quando houver
+  ! ou tropopausa perto de 15 km nos tropicos. O 6 K/km umido
+  ! e media aproximada declarada, nao sondagem.
+  ! inversao_km menor ou igual a zero quer dizer sem inversao.
+  ! zLCL acima do limite devolve o limite, nunca topo absurdo
+  ! abaixo da base nem acima do teto.
+  pure function topo_convectivo_km(zlcl_km, gama, inversao_km, &
+      teto_km) result(topo)
+    real(dp), intent(in) :: zlcl_km, gama, inversao_km, teto_km
+    real(dp) :: topo, limite
+    limite = teto_km
+    if (inversao_km > 0.0_dp) limite = min(limite, inversao_km)
+    limite = max(limite, 0.0_dp)
+    if (zlcl_km >= limite) then
+      topo = limite
+    else if (gama < 6.0_dp) then
+      topo = zlcl_km + (9.8_dp - gama) * zlcl_km / (6.0_dp - gama)
+      topo = min(topo, limite)
+    else
+      topo = limite
+    end if
+    topo = max(topo, min(zlcl_km, limite))
+  end function topo_convectivo_km
+
   pure function tau_genero(genero) result(tau)
     integer, intent(in) :: genero
     real(dp) :: tau
@@ -505,9 +619,23 @@ contains
       cob_alvo(9) = 0.35_dp * max(0.3_dp, min(1.0_dp, ur_b / 0.7_dp))
     if (cape > 1000.0_dp .and. ur_m > 0.5_dp) cob_alvo(10) = 0.3_dp
     zb_estado(9) = max(0.3_dp, min(3.0_dp, zlcl / 1000.0_dp))
-    zt_estado(9) = zb_estado(9) + 1.5_dp
+    ! Topo pelo perfil simples da parcela, correcao dos
+    ! especialistas: Gamma da camada media, 6 K/km umido medio
+    ! aproximado. Cu fica limitado ao topo da tabela do
+    ! genero, 2,5 km, porque sem CAPE de Cb a torre nao e Cu;
+    ! Cb vai ate a tropopausa de cerca de 15 km quando Gamma
+    ! maior ou igual a 6 e a parcela nao para no perfil. A
+    ! inversao de entrada e so sim ou nao, sem altura, entao
+    ! ela nao limita topo aqui: limite por inversao pede a
+    ! altura dela na entrada, registrado como limite. CAPE
+    ! continua decidindo se o Cb e candidato, nao mais o topo.
+    zt_estado(9) = topo_convectivo_km(zb_estado(9), gama_m, &
+                                      0.0_dp, GEN_ZT(9))
+    zt_estado(9) = max(zt_estado(9), zb_estado(9) + 0.2_dp)
     zb_estado(10) = zb_estado(9)
-    zt_estado(10) = min(12.0_dp, zb_estado(10) + 3.0_dp + cape / 500.0_dp)
+    zt_estado(10) = topo_convectivo_km(zb_estado(10), gama_m, &
+                                       0.0_dp, 15.0_dp)
+    zt_estado(10) = max(zt_estado(10), zb_estado(10) + 0.5_dp)
     if (reiniciar) then
       cob_estado = cob_alvo
       off_estado = 0.0_dp
@@ -805,16 +933,19 @@ contains
   ! Radiancia do ceu com nuvem do genero pedido, 0 sem nuvem, na
   ! direcao d com sol s, vetores unitarios com y para cima.
   subroutine radiancia_ceu(d, s, genero, semente, tempo, passos_ceu, &
-                           passos_nuvem, rad, rad_zenite_in)
+                           passos_nuvem, rad, rad_zenite_in, &
+                           pixel_x, pixel_y)
     real(dp), intent(in) :: d(3), s(3), tempo
     integer, intent(in) :: genero, passos_ceu, passos_nuvem
     integer(c_int64_t), intent(in) :: semente
     real(dp), intent(out) :: rad(3)
     real(dp), intent(in), optional :: rad_zenite_in(3)
+    integer, intent(in), optional :: pixel_x, pixel_y
     real(dp) :: origem(3), b, disc, t_max, ds, t, ponto(3), h, mu
     real(dp) :: rho_r, rho_m, rho_o, tau_vista(3), trans_vista(3), trans_sol(3)
     real(dp) :: pr, pm, vis, rad_ceu(3), rad_zenite(3), zenite(3)
-    integer :: i, c
+    real(dp) :: azul, rad_amostra(3)
+    integer :: i, c, n_amostras, quadro
     origem = [0.0_dp, R_TERRA + OBS_ALT, 0.0_dp]
     mu = max(-1.0_dp, min(1.0_dp, dot_product(d, s)))
     pr = fase_rayleigh(mu); pm = fase_mie(mu, G_MIE)
@@ -848,43 +979,64 @@ contains
       end do
     end do
     rad = rad_ceu
-    if (genero == 11) then
-      ! Ceu pelo tempo: candidatos de cima para baixo, cada um
-      ! compondo sobre o fundo ja integrado.
-      if (present(rad_zenite_in)) then
-        rad_zenite = rad_zenite_in
-      else
-        zenite = [0.0_dp, 1.0_dp, 0.0_dp]
-        call radiancia_ceu_sem_nuvem(zenite, s, passos_ceu, rad_zenite)
-      end if
-      block
-        integer, parameter :: ORDEM(10) = [1, 2, 3, 4, 5, 6, 10, 7, 8, 9]
-        ! Passos por genero no modo tempo: camada opaca fecha
-        ! cedo pelo tn, camada fina precisa de menos amostra.
-        integer, parameter :: PASSOS_TEMPO(10) = &
-          [12, 16, 12, 16, 8, 8, 12, 8, 24, 24]
-        integer :: gi
-        real(dp) :: fundo(3)
-        do gi = 1, 10
-          if (cob_estado(ORDEM(gi)) <= 0.005_dp) cycle
-          fundo = rad
-          call integrar_nuvem(origem, d, s, ORDEM(gi), semente, tempo, &
-                              max(4, PASSOS_TEMPO(ORDEM(gi)) * &
-                              passos_nuvem / 16), mu, fundo, &
-                              rad_zenite, rad)
-        end do
-      end block
-      return
-    end if
-    if (genero < 1 .or. genero > N_GENEROS) return
+    if (genero < 1 .or. genero > N_GENEROS + 1) return
     if (present(rad_zenite_in)) then
       rad_zenite = rad_zenite_in
     else
       zenite = [0.0_dp, 1.0_dp, 0.0_dp]
       call radiancia_ceu_sem_nuvem(zenite, s, passos_ceu, rad_zenite)
     end if
-    call integrar_nuvem(origem, d, s, genero, semente, tempo, &
-                        passos_nuvem, mu, rad_ceu, rad_zenite, rad)
+    ! Azul do pixel para o jitter. Chamada direta sem pixel,
+    ! como na validacao, deriva um pixel deterministico da
+    ! direcao, so para o jitter nao voltar a ser rand.
+    if (present(pixel_x) .and. present(pixel_y)) then
+      azul = ruido_azul_pixel(pixel_x, pixel_y)
+    else
+      azul = ruido_azul_pixel(int((d(1) + 1.0_dp) * 512.0_dp), &
+                              int((d(2) + 1.0_dp) * 256.0_dp))
+    end if
+    ! Acumulacao deterministica perto do Sol: o panorama e
+    ! estatico e fica em cache, entao em vez de quadro seguinte
+    ! com reprojecao, N amostras com a sequencia de jitter dos
+    ! especialistas entram na mesma media corrida
+    ! L = L_ant + (L_novo - L_ant)/N, teto N igual a 12.
+    ! Longe do Sol N igual a 1 e o custo e o de antes.
+    n_amostras = amostras_acumulacao(mu)
+    do quadro = 0, n_amostras - 1
+      rad_amostra = rad_ceu
+      if (genero == 11) then
+        ! Ceu pelo tempo: candidatos de cima para baixo, cada um
+        ! compondo sobre o fundo ja integrado.
+        block
+          integer, parameter :: ORDEM(10) = [1, 2, 3, 4, 5, 6, 10, 7, 8, 9]
+          ! Passos por genero no modo tempo: camada opaca fecha
+          ! cedo pelo tn, camada fina precisa de menos amostra.
+          integer, parameter :: PASSOS_TEMPO(10) = &
+            [12, 16, 12, 16, 8, 8, 12, 8, 24, 24]
+          integer :: gi
+          real(dp) :: fundo(3)
+          do gi = 1, 10
+            if (cob_estado(ORDEM(gi)) <= 0.005_dp) cycle
+            fundo = rad_amostra
+            call integrar_nuvem(origem, d, s, ORDEM(gi), semente, tempo, &
+                                max(4, PASSOS_TEMPO(ORDEM(gi)) * &
+                                passos_nuvem / 16), mu, fundo, &
+                                rad_zenite, rad_amostra, azul, quadro)
+          end do
+        end block
+      else
+        call integrar_nuvem(origem, d, s, genero, semente, tempo, &
+                            passos_nuvem, mu, rad_ceu, rad_zenite, &
+                            rad_amostra, azul, quadro)
+      end if
+      if (quadro == 0) then
+        rad = rad_amostra
+      else
+        do c = 1, 3
+          rad(c) = acumular_temporal(rad(c), rad_amostra(c), quadro + 1)
+        end do
+      end if
+    end do
   end subroutine radiancia_ceu
 
   subroutine radiancia_ceu_sem_nuvem(d, s, passos_ceu, rad)
@@ -895,36 +1047,62 @@ contains
   end subroutine radiancia_ceu_sem_nuvem
 
   subroutine integrar_nuvem(origem, d, s, genero, semente, tempo, passos, &
-                            mu, rad_ceu, rad_zenite, rad)
-    real(dp), intent(in) :: origem(3), d(3), s(3), tempo, mu
+                            mu, rad_ceu, rad_zenite, rad, azul, quadro)
+    real(dp), intent(in) :: origem(3), d(3), s(3), tempo, mu, azul
     real(dp), intent(in) :: rad_ceu(3), rad_zenite(3)
-    integer, intent(in) :: genero, passos
+    integer, intent(in) :: genero, passos, quadro
     integer(c_int64_t), intent(in) :: semente
     real(dp), intent(out) :: rad(3)
     real(dp) :: zb, zt, sigma, cobertura, escala(3), seg(2, 2)
     real(dp) :: ln(3), tn, t0, t1, ds, t, ponto(3), h, u, rho, sigma_ext, a
     real(dp) :: trans_sol(3), trans_vista(3), tau_obs(3), tau_ponto(3)
-    real(dp) :: luz(3), amb(3), vis, pn, tau_s
-    integer :: ruido, perfil, nseg, k, i, ordem
-    real(dp) :: jitter
+    real(dp) :: luz(3), amb(3), vis, tau_s, pn_ordem(0:2)
+    real(dp) :: e_tau, e_tau_meio, fator_luz, raio_ponto
+    integer :: ruido, perfil, nseg, k, i, ordem, passos_eff
+    real(dp) :: jitter, amplitude
     call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
     call segmentos_camada(origem, d, zb, zt, seg, nseg)
     ln = 0.0_dp; tn = 1.0_dp
-    pn = fase_nuvem(mu)
-    ! Jitter do inicio do raio, rand por direcao e genero: passo
-    ! largo sem jitter listra o cumulus, ajuste de 2026-12-29.
-    jitter = hash3(int(d(1) * 8192.0_dp, c_int64_t), &
-                   int(d(2) * 8192.0_dp, c_int64_t), &
-                   int(d(3) * 8192.0_dp, c_int64_t), semente, &
-                   int(200 + genero, c_int64_t))
+    ! Fase por ordem e tau do observador sao constantes do
+    ! raio: fora do laco de passos, desempenho preservado.
+    do ordem = 0, 2
+      pn_ordem(ordem) = fase_nuvem_ordem(mu, ordem)
+    end do
+    call tau_lut(OBS_ALT, d(2), tau_obs)
+    ! Jitter azul dos especialistas no lugar do rand por
+    ! direcao: jitter = frac(azul(pixel) + 0,618034 quadro),
+    ! com o azul girado pelo genero para camadas nao errarem
+    ! juntas.
+    jitter = jitter_quadro(azul + 0.618034_dp * real(genero, dp), quadro)
+    ! Amplitude em rampa: dentro da regiao acumulada o jitter
+    ! cobre o passo inteiro e a media resolve o dither azul.
+    ! Fora dela, amostra unica com jitter de passo inteiro
+    ! ditheriza o panorama estatico em xadrez, medido na
+    ! amostra, entao a amplitude cai para 0,15 do passo, com
+    ! rampa entre mu 0,8 e 0,9
+    ! para nao desenhar fronteira. A formula do jitter nao
+    ! muda, muda so quanto do passo ele desloca.
+    amplitude = 0.15_dp + 0.85_dp * suavizar3(0.80_dp, 0.90_dp, mu)
+    ! Passos em direcao ao Sol adaptativos: aproximando do Sol
+    ! sem acumular ainda, um quarto a mais de passos. Dentro
+    ! da acumulacao cada amostra usa tres quartos dos passos,
+    ! porque N amostras ja multiplicam a avaliacao e o total
+    ! efetivo continua bem acima do passo unico de antes.
+    passos_eff = max(1, passos)
+    if (mu >= 0.90_dp) then
+      passos_eff = max(8, passos_eff * 3 / 4)
+    else if (mu >= 0.80_dp) then
+      passos_eff = passos_eff + passos_eff / 4
+    end if
     do k = 1, nseg
       t0 = seg(1, k); t1 = seg(2, k)
-      ds = (t1 - t0) / real(max(1, passos), dp)
-      do i = 1, max(1, passos)
+      ds = (t1 - t0) / real(passos_eff, dp)
+      do i = 1, passos_eff
         if (tn < 0.001_dp) exit
-        t = t0 + (real(i, dp) - 0.5_dp + 0.5_dp * (jitter - 0.5_dp)) * ds
+        t = t0 + (real(i, dp) - 0.5_dp + amplitude * (jitter - 0.5_dp)) * ds
         ponto = origem + t * d
-        h = sqrt(dot_product(ponto, ponto)) - R_TERRA
+        raio_ponto = sqrt(dot_product(ponto, ponto))
+        h = raio_ponto - R_TERRA
         call densidade_nuvem(genero, ponto(1), h, ponto(3), semente, &
                              tempo, rho, sigma_ext)
         if (sigma_ext <= 0.0_dp) cycle
@@ -932,13 +1110,16 @@ contains
         vis = sombra_terra(ponto, s)
         if (vis > 0.0_dp) then
           call transmitancia_lut(h, dot_product(ponto, s) / &
-                                 sqrt(dot_product(ponto, ponto)), trans_sol)
-          tau_s = tau_nuvem_sol(ponto, s, genero, semente, tempo, sigma_ext)
-          luz = 0.0_dp
-          do ordem = 0, 2
-            luz = luz + E_SOL * trans_sol * vis * (0.5_dp**ordem) * pn * &
-                  exp(-(0.5_dp**ordem) * tau_s)
-          end do
+                                 raio_ponto, trans_sol)
+          tau_s = tau_nuvem_sol(ponto, s, genero, semente, tempo, &
+                                sigma_ext, mu)
+          ! exp(-tau/2) e exp(-tau/4) por raiz do exp(-tau).
+          e_tau = exp(-tau_s)
+          e_tau_meio = sqrt(e_tau)
+          fator_luz = E_SOL * vis * (pn_ordem(0) * e_tau + &
+            0.5_dp * pn_ordem(1) * e_tau_meio + &
+            0.25_dp * pn_ordem(2) * sqrt(e_tau_meio))
+          luz = trans_sol * fator_luz
         else
           luz = 0.0_dp
         end if
@@ -946,9 +1127,7 @@ contains
         ! Tatm(O,P): profundidade optica do observador ate o topo na
         ! direcao da vista menos a do ponto ate o topo na mesma
         ! direcao, as duas pela tabela. E a integral no trecho O a P.
-        call tau_lut(OBS_ALT, d(2), tau_obs)
-        call tau_lut(h, dot_product(ponto, d) / &
-                     sqrt(dot_product(ponto, ponto)), tau_ponto)
+        call tau_lut(h, dot_product(ponto, d) / raio_ponto, tau_ponto)
         trans_vista = exp(-max(0.0_dp, tau_obs - tau_ponto))
         a = exp(-sigma_ext * ds)
         ln = ln + tn * trans_vista * (luz + amb) * (1.0_dp - a)
@@ -963,39 +1142,53 @@ contains
   ! Sol, quadratura de Simpson por segmento reaproveitando a
   ! densidade ja calculada no ponto: duas avaliacoes novas por
   ! segmento em vez de marchar a camada inteira de novo.
-  function tau_nuvem_sol(ponto, s, genero, semente, tempo, sigma_ponto) &
-      result(tau_s)
-    real(dp), intent(in) :: ponto(3), s(3), tempo, sigma_ponto
+  function tau_nuvem_sol(ponto, s, genero, semente, tempo, sigma_ponto, &
+      mu) result(tau_s)
+    real(dp), intent(in) :: ponto(3), s(3), tempo, sigma_ponto, mu
     integer, intent(in) :: genero
     integer(c_int64_t), intent(in) :: semente
     real(dp) :: tau_s, zb, zt, sigma, cobertura, escala(3), seg(2, 2)
     real(dp) :: p(3), h, rho, sigma_meio, sigma_fim, comprimento, sigma_ini
-    integer :: ruido, perfil, nseg, k
+    real(dp) :: a_seg, b_seg
+    integer :: ruido, perfil, nseg, k, nsub, j
     call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
     call segmentos_camada(ponto, s, zb, zt, seg, nseg)
+    ! Passos ate o Sol adaptativos: um Simpson so por segmento
+    ! superestima o tau_s e escurece a nuvem, medido como
+    ! circulo de fronteira quando a subdivisao so valia perto
+    ! do Sol. Entao dois subsegmentos de Simpson em todo o
+    ! ceu, reaproveitando a ponta anterior, e tres bem perto
+    ! do Sol, onde a fase para frente amplifica o erro.
+    nsub = 2
+    if (mu >= 0.97_dp) nsub = 3
+    if (mu < 0.97_dp .and. sigma_ponto * &
+        sum(seg(2, :) - seg(1, :)) < 0.3_dp) nsub = 1
     tau_s = 0.0_dp
     do k = 1, nseg
-      comprimento = seg(2, k) - seg(1, k)
+      comprimento = (seg(2, k) - seg(1, k)) / real(nsub, dp)
       if (comprimento <= 0.0_dp) cycle
-      p = ponto + 0.5_dp * (seg(1, k) + seg(2, k)) * s
-      h = sqrt(dot_product(p, p)) - R_TERRA
-      call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
-                           rho, sigma_meio)
-      p = ponto + seg(2, k) * s
-      h = sqrt(dot_product(p, p)) - R_TERRA
-      call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
-                           rho, sigma_fim)
-      if (k == 1 .and. seg(1, k) <= 0.0_dp) then
-        tau_s = tau_s + comprimento * &
-          (sigma_ponto + 4.0_dp * sigma_meio + sigma_fim) / 6.0_dp
-      else
+      sigma_ini = sigma_ponto
+      if (.not. (k == 1 .and. seg(1, k) <= 0.0_dp)) then
         p = ponto + seg(1, k) * s
         h = sqrt(dot_product(p, p)) - R_TERRA
         call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
                              rho, sigma_ini)
+      end if
+      do j = 1, nsub
+        a_seg = seg(1, k) + real(j - 1, dp) * comprimento
+        b_seg = a_seg + comprimento
+        p = ponto + 0.5_dp * (a_seg + b_seg) * s
+        h = sqrt(dot_product(p, p)) - R_TERRA
+        call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
+                             rho, sigma_meio)
+        p = ponto + b_seg * s
+        h = sqrt(dot_product(p, p)) - R_TERRA
+        call densidade_nuvem(genero, p(1), h, p(3), semente, tempo, &
+                             rho, sigma_fim)
         tau_s = tau_s + comprimento * &
           (sigma_ini + 4.0_dp * sigma_meio + sigma_fim) / 6.0_dp
-      end if
+        sigma_ini = sigma_fim
+      end do
     end do
   end function tau_nuvem_sol
 
@@ -1296,7 +1489,7 @@ contains
         passos_nuvem = PASSOS_GENERO(genero)
       if (genero == N_GENEROS + 1) passos_nuvem = 16
       call radiancia_ceu(d, sol, genero, semente, tempo, 32, &
-                         passos_nuvem, rad, rad_zenite)
+                         passos_nuvem, rad, rad_zenite, x, y)
     end block
     r = tom(rad(1)); g = tom(rad(2)); b = tom(rad(3))
     block

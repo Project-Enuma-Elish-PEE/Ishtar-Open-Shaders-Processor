@@ -460,6 +460,124 @@ limiar de subida e de gradiente por camada, CAPE minimo do Cb e
 cobertura alvo dele, pista e vento por camada vindos do servidor
 ou do mundo, e topo convectivo por parcela com sondagem.
 
+## Granulacao, topo convectivo e calibracao 0.9.0
+
+Correcoes trazidas por Mateus em 2026-12-29 dos amigos
+especialistas, credito generico sem identificar ninguem.
+Ceu em resolucao cheia, cache, LOD e voo da Haruna
+preservados: nada disso foi mexido.
+
+Granulacao perto do Sol, atacada primeiro. O rand por
+direcao saiu e entrou jitter azul deterministico por pixel,
+`jitter = frac(azul(pixel) + 0,618034 quadro)`, com
+`azul(pixel)` por gradiente entrelacado de Jimenez, espectro
+azul aproximado sem tabela. O panorama e estatico e fica em
+cache, sem quadro seguinte nem reprojecao viavel, entao a
+acumulacao temporal virou o equivalente deterministico por
+multiplas amostras com a mesma sequencia, na mesma media
+corrida `L = L_ant + (L_novo - L_ant)/N`: N igual a 8 com
+mu maior ou igual a 0,90 e N igual a 12 com mu maior ou
+igual a 0,97, teto dentro da faixa de 8 a 16 para nao
+borrar nuvem em movimento num uso por quadro futuro. Fora
+da regiao acumulada a amplitude do jitter cai em rampa para
+0,15 do passo entre mu 0,8 e 0,9, porque amostra unica com
+jitter de passo inteiro ditheriza o panorama em xadrez,
+medido na amostra. Fase por ordem de espalhamento com
+`g_n = 0,8 * 0,5^n`, pesos 0,7 e 0,3 mantidos e lobulo
+traseiro isotropizando na mesma razao, integral 1 em cada
+ordem e pico em mu igual a 1 caindo de 2,517 para 0,232 e
+0,124. Passos em direcao ao Sol adaptativos: um quarto a
+mais entre mu 0,8 e 0,9, tres quartos dos passos por
+amostra dentro da acumulacao, e o tau ate o Sol com dois
+subsegmentos de Simpson em todo o ceu e tres com mu maior
+ou igual a 0,97. Um Simpson so superestimava o tau e
+escurecia a nuvem, medido como circulo de fronteira quando
+a subdivisao so valia perto do Sol.
+
+Medida de granulacao, mesmo cenario e mesma resolucao
+antes e depois: preset tempestade, semente 7, 512x256, sol
+elevacao 0,5 e azimute 0,7, modo fisico sem apresentacao
+artistica para nao saturar. Metrica: luminancia em
+[0,1], regiao mu maior ou igual a 0,90 com 4919 pixels,
+energia de alta frequencia como media do quadrado do
+laplaciano discreto e diferenca media para vizinho direito
+e de baixo. Antes laplaciano ao quadrado medio 0,013280 e
+diferenca de vizinho 0,023946. Depois 0,001698 e 0,013519,
+queda de 87 por cento e 44 por cento. Com apresentacao
+artistica, laplaciano ao quadrado medio de 0,014111 para
+0,001488. Amostras antes e depois olhadas uma a uma em
+`amostras/tempo-atm/tempestade-sol-antes.png`,
+`tempestade-sol-depois.png`, `tempestade-sol-fisico-antes.png`
+e `tempestade-sol-fisico-depois.png`, mais os cinco presets
+regenerados em `ceu-convectivo.png`, `ceu-tempestade.png`,
+`ceu-frente.png`, `ceu-cirrus.png` e `ceu-limpo.png`.
+
+Tempos de ceu por preset, 512x256, um thread OpenMP nesta
+VM, mediana de 3, mesmo cenario da medida. Antes:
+convectivo 1025 ms, tempestade 1993 ms, frente 1971 ms,
+cirrus 381 ms, limpo 221 ms. Depois: convectivo 1487 ms,
+tempestade 2995 ms, frente 3934 ms, cirrus 483 ms, limpo
+227 ms. O custo sobe onde ha nuvem, pela acumulacao perto
+do Sol e pelo tau subdividido, e fica uma vez por chave de
+cache: repeticao continua vindo do cache sem recalcular.
+Fase por ordem e tau do observador sairam do laco de
+passos para segurar o que dava.
+
+Topo de Cu e Cb pelo perfil simples dos especialistas, z
+em km: `Tamb(z) = Ts - Gamma z`, parcela a 9,8 K/km ate o
+zLCL e 6 K/km acima, 6 K/km medio aproximado declarado.
+Cruzamento fechado
+`z_topo = zLCL + (9,8 - Gamma) zLCL / (6 - Gamma)` para
+Gamma menor que 6, com o excesso da parcela no zLCL como
+hipotese declarada do perfil simples para auditoria. Gamma
+maior ou igual a 6 a parcela nunca para e o topo bate no
+limite: inversao quando houver altura dela, ou tropopausa
+perto de 15 km nos tropicos para o Cb. Cu fica limitado ao
+topo da tabela do genero, 2,5 km. Gamma usado e o da
+camada media. A inversao de entrada ainda e sim ou nao sem
+altura, entao nao limita topo aqui. CAPE continua
+decidindo se o Cb e candidato, nao mais o topo. Casos
+analiticos na validacao: Gamma 4 e zLCL 1 km da topo de
+3,9 km, Gamma 5 e zLCL 0,5 km da 2,9 km, Gamma 7,5 bate no
+teto de 15 km, inversao a 3 km limita o cruzamento de
+3,9 km, zLCL de 16 km acima do teto devolve 15 km sem topo
+absurdo.
+
+Calibracao METAR pronta em `ferramentas/calibracao_metar.py`,
+Python so com biblioteca padrao, lendo CSV parseado ou
+METAR bruto, derivando UR por Magnus, zLCL e cobertura
+alvo em oitavos, ajustando URc e limiares so no conjunto de
+ajuste e reportando erro na conferencia separada. Exemplo
+marcado como exemplo em `ferramentas/metar_exemplo.csv`,
+sem observacao inventada. Dados reais copiados so o
+necessario em `dados/metar/`, com procedencia: Iowa
+Environmental Mesonet, SBKP Viracopos Campinas SP,
+2026-12-18 a 2026-12-28 UTC, 281 observacoes, ajuste de
+2026-12-18 a 2026-12-23 com 153 e conferencia de
+2026-12-24 a 2026-12-28 com 128, dias distintos sem
+vazamento. Resultado: cobertura total com URc atual 0,80
+tem MAE 0,358 no ajuste e 0,238 na conferencia, e o URc
+ajustado de 0,30 piora a conferencia para 0,335, entao nao
+promove. Cobertura baixa abaixo de 2 km com URc atual tem
+MAE 0,319 e 0,225, e o candidato ajustado de 0,91 baixa
+para 0,282 e 0,202, candidato para os especialistas
+decidirem, nao promovido sozinho. Limiar de UR para teto
+BKN ou OVC ajustado em 0,63 piora a acuracia balanceada da
+conferencia de 0,621 para 0,574. Regra de superficie para
+CB ou TCU fica perto do acaso, 0,500 e 0,514 de acuracia
+balanceada. Base da primeira camada contra zLCL com
+coeficiente 125 m por grau tem MAE de 405 m no ajuste e
+474 m na conferencia, e o coeficiente ajustado de 135,6
+piora os dois. Limite: um aeroporto em 11 dias de verao
+convectivo, METAR de superficie nao calibra URc medio e
+alto, Gamma, CAPE, subida nem inversao, e limiar inicial
+continua inicial ate sondagem ou serie maior.
+
+Validacao Fortran com 62 checagens, smoke da Ishtar e do
+EET, Java compilando. Janela e quadro 3D nao verificados
+nesta VM, sem display nem GPU: a prova e compilacao,
+smoke, validacao e amostras offscreen olhadas uma a uma.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.

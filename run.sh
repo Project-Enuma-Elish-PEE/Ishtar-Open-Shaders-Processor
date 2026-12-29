@@ -141,7 +141,7 @@ esac
 echo "compilando a Ishtar em release com $GFORTRAN_BIN"
 # janela abre sem pagar build a cada vez: so compila se o binario
 # faltar ou alguma fonte for mais nova que ele
-if [ ! -x target/release/ishtar ] || [ -n "$(find src Cargo.toml Cargo.lock -newer target/release/ishtar -print -quit 2>/dev/null)" ]; then
+if [ ! -x target/release/ishtar ] || [ -n "$(find src fortran build.rs Cargo.toml Cargo.lock -newer target/release/ishtar -print -quit 2>/dev/null)" ]; then
     GFORTRAN="$GFORTRAN_BIN" cargo build --release
 else
     echo "binario atual, pulando cargo build"
