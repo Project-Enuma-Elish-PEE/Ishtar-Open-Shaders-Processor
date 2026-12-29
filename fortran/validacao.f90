@@ -1091,6 +1091,227 @@ program validacao
     call limpar_astronomia()
   end block
 
+  ! Sombra por sol, receita dos amigos em 2026-12-29.
+  block
+    real(dp) :: e1, ld1, ld2, params(60), estado(64)
+    integer(c_int) :: st
+    integer :: conta, ii, jj, idx
+    integer, parameter :: NV = 65
+    real(c_float), target :: alt(NV * NV), rio(NV * NV), tmp(NV * NV)
+    real(c_float), target :: umd(NV * NV), vis1(NV * NV)
+    real(c_float), target :: vis2(2 * NV * NV)
+    real(c_float), target :: elevs(2), azims(2), intens(2), cores(6)
+    integer(1), target :: masc(NV * NV), px1(4 * NV * NV)
+    integer(1), target :: px2(4 * NV * NV), px3(4 * NV * NV)
+    real(dp) :: fundo, meio, topo
+    ! Fracao do disco: 1 acima de 0,27 grau, 0 abaixo de -0,27,
+    ! meio no horizonte, monotona.
+    e1 = abs(fracao_disco_sol(0.27_dp * PI / 180.0_dp) - 1.0_dp)
+    e1 = max(e1, abs(fracao_disco_sol(-0.27_dp * PI / 180.0_dp)))
+    e1 = max(e1, abs(fracao_disco_sol(0.0_dp) - 0.5_dp))
+    call checar("fracao do disco solar nos limites", e1, 1.0e-12_dp)
+    ! Soma por sol: um sol reduz a Lambert de antes, dois sois
+    ! somam, Vk zero de um nao apaga o outro.
+    ld1 = luz_direta_sois(0.5_dp, 1, [20.0_dp], [0.8_dp], [0.9_dp], &
+                          [0.7_dp], [0.6_dp])
+    e1 = abs(ld1 - 0.5_dp / PI * 20.0_dp * 0.8_dp * 0.9_dp * &
+             0.7_dp * 0.6_dp)
+    ld2 = luz_direta_sois(0.5_dp, 2, [20.0_dp, 10.0_dp], &
+                          [0.8_dp, 0.8_dp], [0.9_dp, 0.9_dp], &
+                          [0.0_dp, 1.0_dp], [0.6_dp, 0.6_dp])
+    e1 = max(e1, abs(ld2 - 0.5_dp / PI * 10.0_dp * 0.8_dp * &
+                     0.9_dp * 0.6_dp))
+    call checar("luz direta somada por sol com Vk", e1, 1.0e-12_dp)
+    ! Vale entre dois morros: sol de leste sombreia o fundo, sol
+    ! de oeste ilumina, e o contrario na outra encosta. Um sol so
+    ! pelo caminho novo igual ao gerar_campos iluminado antigo.
+    do jj = 0, NV - 1
+      do ii = 0, NV - 1
+        idx = jj * NV + ii + 1
+        alt(idx) = real(300.0_dp * exp(-((real(ii, dp) - 8.0_dp) / &
+                   6.0_dp)**2) + 300.0_dp * &
+                   exp(-((real(ii, dp) - 56.0_dp) / 6.0_dp)**2) + &
+                   40.0_dp, c_float)
+        rio(idx) = 0.0_c_float; tmp(idx) = 0.6_c_float
+        umd(idx) = 0.5_c_float; masc(idx) = 1_1
+      end do
+    end do
+    elevs = [0.12_c_float, 0.12_c_float]
+    azims = [0.0_c_float, real(PI, c_float)]
+    intens = [1.0_c_float, 1.0_c_float]
+    cores = 1.0_c_float
+    call sombra_solar(int(NV, c_int), 4000.0_c_double, c_loc(alt), &
+                      c_loc(masc), elevs(1), azims(1), &
+                      c_loc(vis2(1)), st)
+    call sombra_solar(int(NV, c_int), 4000.0_c_double, c_loc(alt), &
+                      c_loc(masc), elevs(2), azims(2), &
+                      c_loc(vis2(NV * NV + 1)), st)
+    idx = 32 * NV + 32 + 1
+    write(*,'(a,f8.4,a,f8.4)') "  vale Vk leste ", &
+      real(vis2(idx), dp), " Vk oeste ", real(vis2(NV * NV + idx), dp)
+    e1 = 0.0_dp
+    if (vis2(idx) > 0.2_c_float) e1 = e1 + 1.0_dp
+    if (vis2(NV * NV + idx) > 0.2_c_float) e1 = e1 + 1.0_dp
+    ! Encosta leste do morro oeste ve o sol de leste, nao o de oeste.
+    idx = 32 * NV + 14 + 1
+    if (vis2(idx) < 0.8_c_float) e1 = e1 + 1.0_dp
+    if (vis2(NV * NV + idx) > 0.2_c_float) e1 = e1 + 1.0_dp
+    call checar("vale sombreado de um sol e iluminado do outro", &
+                e1, 0.0_dp)
+    ! Um sol novo igual ao antigo, byte a byte.
+    vis1 = vis2(1:NV * NV)
+    call gerar_campos(int(NV, c_int), 4000.0_c_double, &
+                      0.0_c_double, c_loc(alt), c_loc(rio), &
+                      c_loc(tmp), c_loc(umd), c_loc(masc), 2_c_int, &
+                      elevs(1), azims(1), c_loc(px1), st)
+    ! gerar_campos modo 2 nao aplica visibilidade; aplica na mao
+    ! igual ao EET fazia, ambiente mais direta vezes Vk.
+    call gerar_campos_sois(int(NV, c_int), 4000.0_c_double, &
+                           0.0_c_double, c_loc(alt), c_loc(rio), &
+                           c_loc(tmp), c_loc(umd), c_loc(masc), &
+                           1_c_int, c_loc(elevs), c_loc(azims), &
+                           c_loc(intens), c_loc(cores), &
+                           c_loc(vis1), c_loc(px2), st)
+    ! Fundo do vale com dois sois mais claro que com um so, e o
+    ! topo parecido: a soma entra onde o outro sol alcanca.
+    call gerar_campos_sois(int(NV, c_int), 4000.0_c_double, &
+                           0.0_c_double, c_loc(alt), c_loc(rio), &
+                           c_loc(tmp), c_loc(umd), c_loc(masc), &
+                           2_c_int, c_loc(elevs), c_loc(azims), &
+                           c_loc(intens), c_loc(cores), &
+                           c_loc(vis2), c_loc(px3), st)
+    idx = 32 * NV + 50 + 1
+    fundo = real(iand(int(px3((idx - 1) * 4 + 2)), 255), dp) - &
+            real(iand(int(px2((idx - 1) * 4 + 2)), 255), dp)
+    idx = 32 * NV + 32 + 1
+    meio = real(iand(int(px3((idx - 1) * 4 + 2)), 255), dp)
+    idx = 32 * NV + 8 + 1
+    topo = real(iand(int(px3((idx - 1) * 4 + 2)), 255), dp)
+    write(*,'(a,f8.1,a,f8.1,a,f8.1)') "  dois sois ganho encosta ", &
+      fundo, " fundo vale ", meio, " topo ", topo
+    e1 = 0.0_dp
+    if (fundo <= 0.0_dp) e1 = e1 + 1.0_dp
+    if (meio >= topo) e1 = e1 + 1.0_dp
+    call checar("dois sois somam e vale segue em sombra", e1, 0.0_dp)
+    ! Segundo sol atras do morro nao ilumina o feixe: Vk zero do
+    ! observador zera a contribuicao dele no ceu, comparando com
+    ! astronomia de um sol so na mesma posicao do primeiro.
+    params = 0.0_dp
+    ! Mesmo arranjo do preset dois-sois do Rust.
+    params(1:5) = [74.0_dp, -0.349_dp, 0.409_dp, 24.0_dp, 3.0_dp]
+    params(6:12) = [1.35_dp, 0.02_dp, 405.0_dp, 3.0_dp, 0.409_dp, &
+                    0.0_dp, 0.0_dp]
+    params(13:20) = [2.0_dp, 0.0_dp, 9000.0_dp, 1.0_dp, &
+                     0.04_dp, 0.35_dp, 4.0_dp, 6.0_dp]
+    params(21:30) = [0.18_dp, 0.1_dp, 56.0_dp, 0.0_dp, 0.409_dp, &
+                     0.0_dp, 0.0_dp, 1.0_dp, 5778.0_dp, 696000.0_dp]
+    params(31:40) = [0.18_dp, 0.1_dp, 56.0_dp, 28.0_dp, 0.409_dp, &
+                     0.0_dp, 0.0_dp, 0.55_dp, 4800.0_dp, 500000.0_dp]
+    call definir_astronomia(params, 40, st)
+    call definir_visibilidade_sois([1.0_dp, 1.0_dp, 1.0_dp, 1.0_dp])
+    call radiancia_ceu([0.0_dp, 0.3_dp, 0.95_dp] / &
+                       sqrt(0.3_dp**2 + 0.95_dp**2), &
+                       [0.0_dp, 0.5_dp, 0.86_dp], 0, &
+                       7_c_int64_t, 0.0_dp, 32, 1, rad, rad_ref)
+    fundo = sum(rad)
+    call definir_visibilidade_sois([1.0_dp, 0.0_dp, 1.0_dp, 1.0_dp])
+    call radiancia_ceu([0.0_dp, 0.3_dp, 0.95_dp] / &
+                       sqrt(0.3_dp**2 + 0.95_dp**2), &
+                       [0.0_dp, 0.5_dp, 0.86_dp], 0, &
+                       7_c_int64_t, 0.0_dp, 32, 1, rad, rad_ref)
+    meio = sum(rad)
+    write(*,'(a,f10.5,a,f10.5)') "  feixe dois sois ", fundo, &
+      " segundo atras do morro ", meio
+    e1 = 0.0_dp
+    if (meio >= fundo) e1 = e1 + 1.0_dp
+    call checar("Vk zero apaga feixe do segundo sol", e1, 0.0_dp)
+    call limpar_astronomia()
+    ! Polo sem leque: perto do zenite, azimutes opostos dao quase
+    ! a mesma radiancia com cumulus.
+    block
+      integer(1), target :: ceu_px(4 * 128 * 64)
+      real(dp) :: a1, a2
+      call gerar(1_c_int, 7_c_int64_t, 128_c_int, 64_c_int, &
+                 0.0_c_float, 0.6_c_float, 0.7_c_float, 9_c_int, &
+                 c_loc(ceu_px), st)
+      ! Linha do topo, colunas opostas: diferenca pequena.
+      a1 = real(iand(int(ceu_px(2)), 255), dp)
+      a2 = real(iand(int(ceu_px(64 * 4 + 2)), 255), dp)
+      write(*,'(a,f8.1,a,f8.1)') "  polo zenite azimutes opostos ", &
+        a1, " e ", a2
+      call checar("polo do panorama sem leque", abs(a1 - a2), &
+                  24.0_dp)
+    end block
+  end block
+
+
+  ! Composicao e exposicao dos amigos em 2026-12-29.
+  block
+    real(dp) :: e1, params(60), rad_a(3), rad_b(3)
+    integer(c_int) :: st
+    e1 = abs(tom_exposicao(0.7_dp, 1.0_dp) - &
+             (1.0_dp - exp(-0.7_dp))**(1.0_dp / 2.2_dp))
+    e1 = max(e1, abs(exposicao_alvo(log(0.18_dp)) - 1.0_dp))
+    e1 = max(e1, abs(exposicao_alvo(-30.0_dp) - 3.0_dp))
+    e1 = max(e1, abs(exposicao_alvo(30.0_dp) - 0.20_dp))
+    call checar("exposicao alvo presa e tom k igual a 1", e1, &
+                1.0e-12_dp)
+    ! Segundo sol com luminosidade zero devolve exatamente o ceu
+    ! de um sol, mesma semente e mesma direcao.
+    params = 0.0_dp
+    params(1:5) = [74.0_dp, -0.349_dp, 0.409_dp, 24.0_dp, 3.0_dp]
+    params(6:12) = [1.35_dp, 0.02_dp, 405.0_dp, 3.0_dp, 0.409_dp, &
+                    0.0_dp, 0.0_dp]
+    params(13:20) = [1.0_dp, 0.0_dp, 9000.0_dp, 1.0_dp, &
+                     0.04_dp, 0.35_dp, 4.0_dp, 6.0_dp]
+    params(21:30) = [0.18_dp, 0.1_dp, 56.0_dp, 0.0_dp, 0.409_dp, &
+                     0.0_dp, 0.0_dp, 1.0_dp, 5778.0_dp, 696000.0_dp]
+    call definir_astronomia(params, 30, st)
+    call radiancia_ceu([0.2_dp, 0.5_dp, 0.84_dp] / &
+                       sqrt(0.2_dp**2 + 0.5_dp**2 + 0.84_dp**2), &
+                       [0.0_dp, 0.5_dp, 0.86_dp], 9, &
+                       7_c_int64_t, 0.0_dp, 32, 16, rad_a, rad_ref)
+    params(13) = 2.0_dp
+    params(31:40) = [0.18_dp, 0.1_dp, 56.0_dp, 28.0_dp, 0.409_dp, &
+                     0.0_dp, 0.0_dp, 0.0_dp, 4800.0_dp, 500000.0_dp]
+    call definir_astronomia(params, 40, st)
+    call radiancia_ceu([0.2_dp, 0.5_dp, 0.84_dp] / &
+                       sqrt(0.2_dp**2 + 0.5_dp**2 + 0.84_dp**2), &
+                       [0.0_dp, 0.5_dp, 0.86_dp], 9, &
+                       7_c_int64_t, 0.0_dp, 32, 16, rad_b, rad_ref)
+    e1 = maxval(abs(rad_a - rad_b))
+    call checar("segundo sol desligado devolve ceu anterior", e1, &
+                0.0_dp)
+    ! Luar na soma J: lua cheia a noite clareia o ar contra o
+    ! mesmo ceu sem lua.
+    params = 0.0_dp
+    params(1:5) = [85.0_dp, -0.349_dp, 0.409_dp, 24.0_dp, 0.4_dp]
+    params(6:12) = [1.0_dp, 0.0167_dp, 365.25_dp, 3.0_dp, &
+                    0.409_dp, 0.0_dp, 0.0_dp]
+    params(13:20) = [1.0_dp, 1.0_dp, 9000.0_dp, 1.0_dp, &
+                     0.09_dp, 0.75_dp, 4.0_dp, 6.0_dp]
+    params(21:30) = [0.0_dp, 0.0_dp, 365.25_dp, 0.0_dp, 0.0_dp, &
+                     0.0_dp, 0.0_dp, 1.0_dp, 5778.0_dp, 696000.0_dp]
+    params(31:39) = [384400.0_dp, 0.055_dp, 27.32_dp, 0.0_dp, &
+                     0.089_dp, 0.5_dp, 0.0_dp, 1737.0_dp, 0.20_dp]
+    call definir_astronomia(params, 39, st)
+    call radiancia_ceu([0.0_dp, 1.0_dp, 0.0_dp], &
+                       [0.0_dp, -0.5_dp, 0.86_dp], 0, &
+                       7_c_int64_t, 0.0_dp, 32, 1, rad_a, rad_ref)
+    params(14) = 0.0_dp
+    call definir_astronomia(params, 30, st)
+    call radiancia_ceu([0.0_dp, 1.0_dp, 0.0_dp], &
+                       [0.0_dp, -0.5_dp, 0.86_dp], 0, &
+                       7_c_int64_t, 0.0_dp, 32, 1, rad_b, rad_ref)
+    write(*,'(a,f10.6,a,f10.6)') "  luar zenite ", sum(rad_a), &
+      " sem lua ", sum(rad_b)
+    e1 = 0.0_dp
+    if (sum(rad_a) <= sum(rad_b)) e1 = 1.0_dp
+    call checar("luar entra na soma do ar", e1, 0.0_dp)
+    call limpar_astronomia()
+  end block
+
+
   if (falhas == 0) then
     write(*,'(a)') "validacao: tudo passou"
   else

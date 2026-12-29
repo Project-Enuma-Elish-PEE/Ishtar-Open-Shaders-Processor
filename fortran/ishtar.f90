@@ -32,7 +32,9 @@ module ishtar_nucleo
   use, intrinsic :: iso_fortran_env, only: real64, real32
   implicit none
   private
-  public :: gerar, gerar_campos, superficie_agua, gerar_normal_agua
+  public :: gerar, gerar_campos, gerar_campos_sois, superficie_agua
+  public :: gerar_normal_agua, definir_visibilidade_sois
+  public :: luz_direta_sois, fracao_disco_sol
   public :: sol_posicao, sol_posicao_dia, velocidade_manning
   public :: sombra_solar, fluxo_agua
   public :: detectar_quedas, goticula_posicao, goticula_impacto
@@ -60,6 +62,7 @@ module ishtar_nucleo
   public :: fase_lua_fracao, eclipse_disco, fluxo_magnitude
   public :: magnitude_amostra, cor_planck, irradiancia_sol
   public :: exposicao_fundo, compor_astros, galaxia_densidade
+  public :: exposicao_alvo, tom_exposicao, k_exposicao_atual
   public :: definir_astronomia, limpar_astronomia, astronomia_ativa
   public :: estado_astronomia, cache_panorama_astros
   public :: N_GENEROS
@@ -173,6 +176,17 @@ module ishtar_nucleo
   real(dp), save :: astro_escala_disco_sol = 4.0_dp
   real(dp), save :: astro_escala_disco_lua = 6.0_dp
   real(dp), save :: astro_exposicao = 1.0_dp
+  ! Editor de ceu: ganho do luar na soma J, exposicao manual
+  ! multiplicando o k automatico e forca da cor artistica.
+  real(dp), save :: astro_ganho_luar = 1.0_dp
+  real(dp), save :: exposicao_manual = 1.0_dp
+  real(dp), save :: cor_forte = 1.0_dp
+  ! Exposicao automatica da composicao dos amigos: k suavizado
+  ! no tempo entre geracoes, 0 ainda nao calculado. Fixa com
+  ! ISHTAR_EXPOSICAO_FIXA=1 da k igual a 1, para o teste de
+  ! equivalencia desligando nuvem ou segundo sol.
+  real(dp), save :: k_exposicao = 0.0_dp
+  logical, save :: exposicao_fixa = .false.
   ! Modo fisico ISHTAR_CEU_FISICO=1 desliga o exagero tambem na
   ! astronomia: disco no raio real, cor de Planck pura e fundo
   ! atenuado. Lido uma vez por gerar, nao por pixel.
@@ -187,6 +201,14 @@ module ishtar_nucleo
   real(dp), save :: sol_cor(3, ASTRO_MAX_SOIS) = 1.0_dp
   real(dp), save :: sol_raio_ang(ASTRO_MAX_SOIS) = 0.0_dp
   real(dp), save :: sol_eclipse(ASTRO_MAX_SOIS) = 0.0_dp
+  ! Visibilidade do disco de cada sol para o observador, Vk da
+  ! receita dos amigos em 2026-12-29: sombra calculada por sol e
+  ! contribuicoes somadas. Quem chama, o EET, mede Vk na celula da
+  ! camera pela varredura de horizonte de cada sol e entrega aqui;
+  ! o termo entra no raio crepuscular da atmosfera e da nuvem, para
+  ! o segundo sol nao iluminar atraves do morro no feixe. Padrao 1,
+  ! sem terreno entre observador e sol, caminho de antes.
+  real(dp), save :: vis_feixe_sol(ASTRO_MAX_SOIS) = 1.0_dp
   real(dp), save :: lua_dir_local(3, ASTRO_MAX_LUAS) = 0.0_dp
   real(dp), save :: lua_dist_km(ASTRO_MAX_LUAS) = 1.0_dp
   real(dp), save :: lua_raio_ang(ASTRO_MAX_LUAS) = 0.0_dp
@@ -466,6 +488,42 @@ contains
       n = 1
     end if
   end function amostras_acumulacao
+
+  ! Fracao do disco solar acima do horizonte, raio angular de
+  ! 0,27 grau da receita: sol com elevacao maior que -0,27 grau
+  ! ainda entra na soma, com o disco parcial em rampa suave.
+  ! Acima de +0,27 grau vale 1 exato, o caminho de antes.
+  pure function fracao_disco_sol(elev) result(f)
+    real(dp), intent(in) :: elev
+    real(dp) :: f, raio
+    raio = 0.27_dp * PI / 180.0_dp
+    f = suavizar3(-raio, raio, elev)
+  end function fracao_disco_sol
+
+  subroutine definir_visibilidade_sois(vk)
+    real(dp), intent(in) :: vk(ASTRO_MAX_SOIS)
+    vis_feixe_sol = max(0.0_dp, min(1.0_dp, vk))
+  end subroutine definir_visibilidade_sois
+
+  ! Luz direta somada por sol, receita dos amigos em 2026-12-29:
+  ! Ld = rho/pi soma_k Ek Tatm,k Tnuvem,k Vk max(0, N.sk), com
+  ! Vk a fracao do disco k visivel, sombra de terreno e copas
+  ! daquele sol. Um sol so reduz a formula de antes.
+  pure function luz_direta_sois(albedo, n_sois, e_sol, t_atm, &
+                                t_nuvem, vis, ndotl) result(ld)
+    real(dp), intent(in) :: albedo
+    integer, intent(in) :: n_sois
+    real(dp), intent(in) :: e_sol(:), t_atm(:), t_nuvem(:)
+    real(dp), intent(in) :: vis(:), ndotl(:)
+    real(dp) :: ld
+    integer :: k
+    ld = 0.0_dp
+    do k = 1, n_sois
+      ld = ld + e_sol(k) * t_atm(k) * t_nuvem(k) * vis(k) * &
+           max(0.0_dp, ndotl(k))
+    end do
+    ld = albedo / PI * ld
+  end function luz_direta_sois
 
   pure function sombra_terra(ponto, sol) result(v)
     real(dp), intent(in) :: ponto(3), sol(3)
@@ -1223,6 +1281,7 @@ contains
   end function astronomia_ativa
 
   subroutine limpar_astronomia()
+    vis_feixe_sol = 1.0_dp
     astro_ativo = .false.
     astro_n_sois = 0
     astro_n_luas = 0
@@ -1260,6 +1319,19 @@ contains
     astro_ganho_nebulosa = params(18)
     astro_escala_disco_sol = params(19)
     astro_escala_disco_lua = params(20)
+    ! Editor de ceu no fim do vetor, opcional para ABI antiga:
+    ! ganho luar, exposicao manual e forca da cor artistica.
+    astro_ganho_luar = 1.0_dp
+    exposicao_manual = 1.0_dp
+    cor_forte = 1.0_dp
+    if (n_params >= 23 + astro_n_sois * 10 + astro_n_luas * 9) then
+      astro_ganho_luar = max(0.0_dp, params(21 + astro_n_sois * 10 + &
+                                            astro_n_luas * 9))
+      exposicao_manual = max(0.05_dp, min(20.0_dp, &
+        params(22 + astro_n_sois * 10 + astro_n_luas * 9)))
+      cor_forte = max(0.0_dp, min(1.0_dp, &
+        params(23 + astro_n_sois * 10 + astro_n_luas * 9)))
+    end if
     if (astro_n_sois < 1 .or. astro_n_sois > ASTRO_MAX_SOIS .or. &
         astro_n_luas < 0 .or. astro_n_luas > ASTRO_MAX_LUAS .or. &
         astro_planeta(1) <= 0.0_dp .or. astro_planeta(3) <= 0.0_dp .or. &
@@ -1733,6 +1805,38 @@ contains
     end if
   end subroutine sois_efetivos
 
+  ! Fontes da soma J da composicao: sois e luas, luar tambem
+  ! ilumina ar e nuvem. Irradiancia do luar e exagero artistico
+  ! declarado, ganho do editor vezes fase, albedo e sombra do
+  ! planeta, cor azulada forte para a Haruna. Vk do observador
+  ! vale para sol; lua usa 1, declarado.
+  subroutine fontes_efetivas(s, dirs, irrads, cores, vis_feixe, n_fontes)
+    real(dp), intent(in) :: s(3)
+    real(dp), intent(out) :: dirs(3, 8), irrads(8), cores(3, 8)
+    real(dp), intent(out) :: vis_feixe(8)
+    integer, intent(out) :: n_fontes
+    integer :: k
+    dirs = 0.0_dp; irrads = 0.0_dp; cores = 1.0_dp; vis_feixe = 1.0_dp
+    call sois_efetivos(s, dirs(:, 1:ASTRO_MAX_SOIS), &
+                       irrads(1:ASTRO_MAX_SOIS), &
+                       cores(:, 1:ASTRO_MAX_SOIS), n_fontes)
+    do k = 1, n_fontes
+      vis_feixe(k) = vis_feixe_sol(k)
+    end do
+    if (.not. astro_ativo) return
+    do k = 1, astro_n_luas
+      if (n_fontes >= 8) exit
+      if (lua_fase(k) <= 0.0_dp .or. astro_ganho_luar <= 0.0_dp) cycle
+      n_fontes = n_fontes + 1
+      dirs(:, n_fontes) = lua_dir_local(:, k)
+      irrads(n_fontes) = E_SOL * 0.015_dp * astro_ganho_luar * &
+        lua_fase(k) * (astro_luas(9, k) / 0.14_dp) * &
+        (1.0_dp - lua_sombra(k))
+      cores(:, n_fontes) = [0.72_dp, 0.85_dp, 1.20_dp]
+      vis_feixe(n_fontes) = 1.0_dp
+    end do
+  end subroutine fontes_efetivas
+
   ! Radiancia do ceu com nuvem do genero pedido, 0 sem nuvem, na
   ! direcao d com sol s, vetores unitarios com y para cima. Com
   ! astronomia definida, s e o sol principal e a soma por sol da
@@ -1755,11 +1859,11 @@ contains
     real(dp) :: rho_r, rho_m, rho_o, tau_vista(3), trans_vista(3), trans_sol(3)
     real(dp) :: pr, pm, vis, rad_ceu(3), rad_zenite(3), zenite(3)
     real(dp) :: azul, rad_amostra(3), trans_nuvem, tn_amostra
-    real(dp) :: dirs(3, ASTRO_MAX_SOIS), irrads(ASTRO_MAX_SOIS)
-    real(dp) :: cores(3, ASTRO_MAX_SOIS), mu_sol
+    real(dp) :: dirs(3, 8), irrads(8), cores(3, 8), vis_fonte(8)
+    real(dp) :: mu_sol
     integer :: i, c, n_amostras, quadro, n_sois, k
     origem = [0.0_dp, R_TERRA + OBS_ALT, 0.0_dp]
-    call sois_efetivos(s, dirs, irrads, cores, n_sois)
+    call fontes_efetivas(s, dirs, irrads, cores, vis_fonte, n_sois)
     mu = -1.0_dp
     do k = 1, n_sois
       mu = max(mu, max(-1.0_dp, min(1.0_dp, dot_product(d, dirs(:, k)))))
@@ -1788,7 +1892,7 @@ contains
       ! Terra e a transmitancia ate cada um.
       do k = 1, n_sois
         if (irrads(k) <= 0.0_dp) cycle
-        vis = sombra_terra(ponto, dirs(:, k))
+        vis = sombra_terra(ponto, dirs(:, k)) * vis_fonte(k)
         if (vis <= 0.0_dp) cycle
         call transmitancia_lut(h, dot_product(ponto, dirs(:, k)) / &
                                sqrt(dot_product(ponto, ponto)), trans_sol)
@@ -1892,16 +1996,15 @@ contains
     real(dp) :: ln(3), tn, t0, t1, ds, t, ponto(3), h, u, rho, sigma_ext, a
     real(dp) :: trans_sol(3), trans_vista(3), tau_obs(3), tau_ponto(3)
     real(dp) :: luz(3), amb(3), vis, tau_s
-    real(dp) :: pn_ordem(0:2, ASTRO_MAX_SOIS), mu_sol(ASTRO_MAX_SOIS)
-    real(dp) :: dirs(3, ASTRO_MAX_SOIS), irrads(ASTRO_MAX_SOIS)
-    real(dp) :: cores(3, ASTRO_MAX_SOIS)
+    real(dp) :: pn_ordem(0:2, 8), mu_sol(8)
+    real(dp) :: dirs(3, 8), irrads(8), cores(3, 8), vis_fonte(8)
     real(dp) :: e_tau, e_tau_meio, fator_luz, raio_ponto
     integer :: ruido, perfil, nseg, k, i, ordem, passos_eff, n_sois, ks
     real(dp) :: jitter, amplitude
     call genero_info(genero, zb, zt, sigma, cobertura, escala, ruido, perfil)
     call segmentos_camada(origem, d, zb, zt, seg, nseg)
     ln = 0.0_dp; tn = 1.0_dp
-    call sois_efetivos(s, dirs, irrads, cores, n_sois)
+    call fontes_efetivas(s, dirs, irrads, cores, vis_fonte, n_sois)
     ! Fase por ordem e por sol e tau do observador sao constantes
     ! do raio: fora do laco de passos, desempenho preservado.
     do ks = 1, n_sois
@@ -1955,7 +2058,7 @@ contains
         luz = 0.0_dp
         do ks = 1, n_sois
           if (irrads(ks) <= 0.0_dp) cycle
-          vis = sombra_terra(ponto, dirs(:, ks))
+          vis = sombra_terra(ponto, dirs(:, ks)) * vis_fonte(ks)
           if (vis <= 0.0_dp) cycle
           call transmitancia_lut(h, dot_product(ponto, dirs(:, ks)) / &
                                  raio_ponto, trans_sol)
@@ -2190,10 +2293,35 @@ contains
   pure function tom(v) result(r)
     real(dp), intent(in) :: v
     real(dp) :: r
-    ! Mapeamento dos especialistas: Cor = 1 - exp(-k L), k = 1,
-    ! pixel proporcional a Cor^(1/2.2).
-    r = limitar((1.0_dp - exp(-max(0.0_dp, v)))**(1.0_dp / 2.2_dp))
+    r = tom_exposicao(v, 1.0_dp)
   end function tom
+
+  ! Mapeamento unico no final da composicao dos amigos:
+  ! pixel = 255 (1 - exp(-k L))^(1/2,2), aqui em 0 a 1.
+  pure function tom_exposicao(v, k) result(r)
+    real(dp), intent(in) :: v, k
+    real(dp) :: r
+    r = limitar((1.0_dp - exp(-max(0.0_dp, k) * &
+                 max(0.0_dp, v)))**(1.0_dp / 2.2_dp))
+  end function tom_exposicao
+
+  ! k automatico: 0,18 sobre a media geometrica da luminancia,
+  ! preso entre kmin e kmax para a noite nao virar dia.
+  pure function exposicao_alvo(media_ln_y) result(k)
+    real(dp), intent(in) :: media_ln_y
+    real(dp) :: k
+    k = max(0.20_dp, min(3.0_dp, 0.18_dp / exp(media_ln_y)))
+  end function exposicao_alvo
+
+  function k_exposicao_atual() result(k)
+    real(dp) :: k
+    if (exposicao_fixa .or. k_exposicao <= 0.0_dp) then
+      k = 1.0_dp
+    else
+      k = k_exposicao
+    end if
+    k = k * exposicao_manual
+  end function k_exposicao_atual
 
   subroutine gerar(tipo, semente, largura, altura_px, tempo, sol_elev, sol_azim, genero, saida, status)
     integer(c_int), intent(in) :: tipo, largura, altura_px, genero
@@ -2231,10 +2359,12 @@ contains
       integer :: tam
       call get_environment_variable("ISHTAR_CEU_FISICO", fisico, tam)
       astro_fisico = (tam == 1 .and. fisico(1:1) == "1")
+      call get_environment_variable("ISHTAR_EXPOSICAO_FIXA", fisico, tam)
+      exposicao_fixa = (tam == 1 .and. fisico(1:1) == "1")
     end block
     call preparar_transmitancia()
     sol = [lx, lz, ly]
-    if (astro_ativo .and. tipo == TIPO_CEU) then
+    if (astro_ativo) then
       ! Com astronomia, a efemeride manda: o sol principal vem
       ! dela e elevacao e azimute do pedido nao posicionam mais
       ! o ceu. O panorama do fundo prepara uma vez, em cache,
@@ -2242,13 +2372,89 @@ contains
       sol = sol_dir_local(:, 1)
       elev_s = asin(max(-1.0_dp, min(1.0_dp, sol(2))))
       azim_s = atan2(sol(3), sol(1))
-      call preparar_panorama_astros(semente, int(largura))
+      if (tipo == TIPO_CEU) call preparar_panorama_astros(semente, int(largura))
     end if
     zenite = [0.0_dp, 1.0_dp, 0.0_dp]
     call radiancia_ceu(zenite, sol, 0, semente, t_s, 32, 1, rad_zenite)
     ceu_ref = [tom(rad_zenite(1)), tom(rad_zenite(2)), tom(rad_zenite(3))]
     call preparar_ondas(semente, comp_m, comp_n, comp_amp, comp_fase, &
                         comp_omega, comp_kx, comp_ky)
+    if (tipo == TIPO_CEU) then
+      ! Composicao dos amigos: radiancia linear de todos os
+      ! pixels primeiro, exposicao automatica pela media de
+      ! ln(Y + 1e-6) com k preso e suavizado no tempo, mapeamento
+      ! de cor uma unica vez no final, apresentacao forte depois
+      ! da fisica. Exposicao fixa da k igual a 1 exato.
+      block
+        real(real32), allocatable :: buf(:, :, :)
+        real(dp) :: rad(3), soma_ln, media_ln, k_alvo, k_uso, lum
+        integer(c_int64_t) :: conta
+        allocate(buf(3, largura, altura_px))
+        !$omp parallel do schedule(static) collapse(2) &
+        !$omp& private(x, y, rad) &
+        !$omp& if(int(largura, c_int64_t) * int(altura_px, c_int64_t) > 16384_c_int64_t)
+        do y = 0, altura_px - 1
+          do x = 0, largura - 1
+            call pixel_ceu_rad(x, y, largura, altura_px, t_s, elev_s, &
+                               azim_s, int(genero), semente, &
+                               rad_zenite, rad)
+            buf(:, x + 1, y + 1) = real(rad, real32)
+          end do
+        end do
+        !$omp end parallel do
+        soma_ln = 0.0_dp; conta = 0_c_int64_t
+        do y = 1, altura_px
+          do x = 1, largura
+            if (buf(1, x, y) < 0.0_real32) cycle
+            lum = 0.2126_dp * real(buf(1, x, y), dp) + &
+                  0.7152_dp * real(buf(2, x, y), dp) + &
+                  0.0722_dp * real(buf(3, x, y), dp)
+            soma_ln = soma_ln + log(max(0.0_dp, lum) + 1.0e-6_dp)
+            conta = conta + 1_c_int64_t
+          end do
+        end do
+        if (exposicao_fixa .or. conta == 0_c_int64_t) then
+          k_uso = 1.0_dp
+        else
+          media_ln = soma_ln / real(conta, dp)
+          k_alvo = exposicao_alvo(media_ln)
+          if (k_exposicao <= 0.0_dp) then
+            k_exposicao = k_alvo
+          else
+            ! Suaviza no tempo para a imagem nao piscar entre
+            ! geracoes do tempo acelerado.
+            k_exposicao = exp(0.65_dp * log(k_exposicao) + &
+                              0.35_dp * log(k_alvo))
+          end if
+          k_uso = k_exposicao
+        end if
+        k_uso = k_uso * exposicao_manual
+        !$omp parallel do schedule(static) collapse(2) &
+        !$omp& private(x, y, r, g, b, i) &
+        !$omp& if(int(largura, c_int64_t) * int(altura_px, c_int64_t) > 16384_c_int64_t)
+        do y = 0, altura_px - 1
+          do x = 0, largura - 1
+            if (buf(1, x + 1, y + 1) < 0.0_real32) then
+              r = 0.0_dp; g = 0.0_dp; b = 0.0_dp
+            else
+              r = tom_exposicao(real(buf(1, x + 1, y + 1), dp), k_uso)
+              g = tom_exposicao(real(buf(2, x + 1, y + 1), dp), k_uso)
+              b = tom_exposicao(real(buf(3, x + 1, y + 1), dp), k_uso)
+              if (.not. astro_fisico) &
+                call apresentacao_ceu(r, g, b, elev_s)
+            end if
+            i = (y * largura + x) * 4
+            px(i + 1) = int(limitar(r) * 255.0_dp, 1)
+            px(i + 2) = int(limitar(g) * 255.0_dp, 1)
+            px(i + 3) = int(limitar(b) * 255.0_dp, 1)
+            px(i + 4) = int(-1, 1)
+          end do
+        end do
+        !$omp end parallel do
+        deallocate(buf)
+      end block
+      return
+    end if
     !$omp parallel do schedule(static) collapse(2) &
     !$omp& private(x, y, u, v, r, g, b, i) &
     !$omp& if(int(largura, c_int64_t) * int(altura_px, c_int64_t) > 16384_c_int64_t)
@@ -2291,10 +2497,11 @@ contains
   ! na astronomia. Nao contamina numero validado: radiancia
   ! fisica entra, cor de apresentacao sai. Desligavel com
   ! ISHTAR_CEU_FISICO=1, que tambem desliga o exagero dos astros.
-  pure subroutine apresentacao_ceu(r, g, b, elev_sol)
+  subroutine apresentacao_ceu(r, g, b, elev_sol)
     real(dp), intent(inout) :: r, g, b
     real(dp), intent(in) :: elev_sol
-    real(dp) :: luma, quente, frio
+    real(dp) :: luma, quente, frio, r0, g0, b0
+    r0 = r; g0 = g; b0 = b
     luma = 0.2126_dp * r + 0.7152_dp * g + 0.0722_dp * b
     ! Saturacao forte em torno da luminancia, cores claras e
     ! chamativas a pedido de Mateus para a Haruna.
@@ -2314,6 +2521,11 @@ contains
     ! Contraste em S suave, sem estourar o branco da nuvem.
     r = contraste_s(r); g = contraste_s(g); b = contraste_s(b)
     r = limitar(r); g = limitar(g); b = limitar(b)
+    ! Forca da cor do editor: 1 e a apresentacao de antes, 0 e
+    ! so a fisica mapeada. Desligado devolve a imagem anterior.
+    r = r0 + (r - r0) * cor_forte
+    g = g0 + (g - g0) * cor_forte
+    b = b0 + (b - b0) * cor_forte
   end subroutine apresentacao_ceu
 
   pure function contraste_s(v) result(r)
@@ -2324,13 +2536,17 @@ contains
     r = 0.25_dp * x + 0.75_dp * r
   end function contraste_s
 
-  subroutine pixel_ceu(x, y, largura, altura_px, tempo, elev_s, azim_s, &
-                       genero, semente, rad_zenite, r, g, b)
+  ! Radiancia linear do pixel de ceu, antes do mapeamento unico
+  ! do final: fundo de astros, marcha de ar e nuvem com soma por
+  ! fonte e composicao atras das transmitancias. Morro da
+  ! silhueta devolve radiancia negativa marcada, superficie.
+  subroutine pixel_ceu_rad(x, y, largura, altura_px, tempo, elev_s, &
+                           azim_s, genero, semente, rad_zenite, rad)
     integer, intent(in) :: x, y, largura, altura_px, genero
     real(dp), intent(in) :: tempo, elev_s, azim_s, rad_zenite(3)
     integer(c_int64_t), intent(in) :: semente
-    real(dp), intent(out) :: r, g, b
-    real(dp) :: phi, theta, d(3), sol(3), rad(3), morro, lixo1, lixo2
+    real(dp), intent(out) :: rad(3)
+    real(dp) :: phi, theta, d(3), sol(3), morro, lixo1, lixo2
     ! Panorama equiretangular 2:1 na convencao do sky.wgsl do Enki:
     ! u = atan2(dir.z, dir.x)/(2pi) + 0.5 e v = acos(dir.y)/pi, com
     ! y para cima. As formulas dos especialistas sao por direcao do
@@ -2344,7 +2560,7 @@ contains
     call fbm_grad((phi + PI) / (2.0_dp * PI), 0.625_dp, 8_c_int64_t, &
                   semente, 41_c_int64_t, 5, morro, lixo1, lixo2)
     if (theta * 180.0_dp / PI < 1.5_dp * morro) then
-      r = 0.0_dp; g = 0.0_dp; b = 0.0_dp
+      rad = -1.0_dp
       return
     end if
     block
@@ -2372,7 +2588,40 @@ contains
         rad = rad_total
       end if
     end block
-    r = tom(rad(1)); g = tom(rad(2)); b = tom(rad(3))
+    ! Polo do panorama sem pinwheel: perto do zenite e do nadir o
+    ! azimute gira rapido por pixel e a nuvem estica em leque ao
+    ! olhar para cima. Mistura para a radiancia do polo, mesma
+    ! para todo azimute, em rampa de 78 a 88 graus de elevacao.
+    block
+      real(dp) :: peso_polo, rad_polo(3), dir_polo(3)
+      peso_polo = suavizar3(78.0_dp * PI / 180.0_dp, &
+                            88.0_dp * PI / 180.0_dp, abs(theta))
+      if (peso_polo > 0.0_dp) then
+        dir_polo = [0.0_dp, sign(1.0_dp, theta), 0.0_dp]
+        call radiancia_ceu(dir_polo, sol, genero, semente, tempo, &
+                           32, 1, rad_polo, rad_zenite)
+        rad = rad * (1.0_dp - peso_polo) + rad_polo * peso_polo
+      end if
+    end block
+  end subroutine pixel_ceu_rad
+
+  subroutine pixel_ceu(x, y, largura, altura_px, tempo, elev_s, azim_s, &
+                       genero, semente, rad_zenite, r, g, b)
+    integer, intent(in) :: x, y, largura, altura_px, genero
+    real(dp), intent(in) :: tempo, elev_s, azim_s, rad_zenite(3)
+    integer(c_int64_t), intent(in) :: semente
+    real(dp), intent(out) :: r, g, b
+    real(dp) :: rad(3), k
+    call pixel_ceu_rad(x, y, largura, altura_px, tempo, elev_s, &
+                       azim_s, genero, semente, rad_zenite, rad)
+    if (rad(1) < 0.0_dp) then
+      r = 0.0_dp; g = 0.0_dp; b = 0.0_dp
+      return
+    end if
+    k = k_exposicao_atual()
+    r = tom_exposicao(rad(1), k)
+    g = tom_exposicao(rad(2), k)
+    b = tom_exposicao(rad(3), k)
     if (.not. astro_fisico) call apresentacao_ceu(r, g, b, elev_s)
   end subroutine pixel_ceu
 
@@ -2383,7 +2632,7 @@ contains
     s = suave(t)
   end function smoothstep_dp
 
-  pure subroutine pixel_agua(u, v, tempo, lx, ly, lz, semente, comp_m, comp_n, &
+  subroutine pixel_agua(u, v, tempo, lx, ly, lz, semente, comp_m, comp_n, &
                              comp_amp, comp_fase, comp_omega, comp_kx, comp_ky, &
                              ceu_ref_tom, r, g, b)
     real(dp), intent(in) :: u, v, tempo, lx, ly, lz
@@ -2395,6 +2644,10 @@ contains
     real(dp), intent(out) :: r, g, b
     real(dp) :: h_m, dhdx, dhdy, nx, ny, nz, inv, ndotl, ndotv, fres
     real(dp) :: hx, hy, hz, ndoth, espec, espuma, detalhe, d1, d2
+    real(dp) :: dirs(3, ASTRO_MAX_SOIS), irrads(ASTRO_MAX_SOIS)
+    real(dp) :: cores(3, ASTRO_MAX_SOIS), espec_rgb(3), direta_rgb(3)
+    real(dp) :: peso_sol, elev_k
+    integer :: n_sois, k
     call agua_campo_comp(u, v, tempo, comp_m, comp_n, comp_amp, comp_fase, &
                          comp_omega, comp_kx, comp_ky, h_m, dhdx, dhdy)
     ! Detalhe capilar artistico com gradiente analitico, escala pequena.
@@ -2404,47 +2657,80 @@ contains
     dhdy = dhdy + d2 * 0.012_dp / 64.0_dp
     inv = 1.0_dp / sqrt(dhdx * dhdx + dhdy * dhdy + 1.0_dp)
     nx = -dhdx * inv; ny = -dhdy * inv; nz = inv
-    ndotl = max(0.0_dp, nx * lx + ny * ly + nz * lz)
     ! Vista quase vertical sobre o tile, escolha declarada.
     ndotv = nz
     fres = fresnel_schlick(ndotv, f0_agua())
-    ! Meio vetor vista e sol para o GGX.
-    hx = lx; hy = ly; hz = lz + 1.0_dp
-    inv = 1.0_dp / sqrt(hx * hx + hy * hy + hz * hz)
-    hx = hx * inv; hy = hy * inv; hz = hz * inv
-    ndoth = max(0.0_dp, nx * hx + ny * hy + nz * hz)
-    espec = ggx_d(ndoth, 0.12_dp) * fresnel_schlick(max(0.0_dp, hx * lx + hy * ly + hz * lz), f0_agua()) &
-            / max(1.0e-6_dp, 4.0_dp * ndotv) * ndotl
+    ! Esol e brilho somados por sol, receita dos amigos: cada sol
+    ! com direcao, cor e intensidade proprias. O Vk de cada celula
+    ! entra onde a textura e aplicada sobre o terreno, no EET, e
+    ! no passe 3D por vertice; aqui o tile e generico, sem terreno.
+    ! Sem astronomia, um sol branco de intensidade 1, o de antes.
+    call sois_efetivos([lx, lz, ly], dirs, irrads, cores, n_sois)
+    espec_rgb = 0.0_dp; direta_rgb = 0.0_dp; ndotl = 0.0_dp
+    do k = 1, n_sois
+      elev_k = asin(max(-1.0_dp, min(1.0_dp, dirs(2, k))))
+      if (elev_k <= -0.27_dp * PI / 180.0_dp) cycle
+      peso_sol = irrads(k) / E_SOL * fracao_disco_sol(elev_k)
+      if (peso_sol <= 0.0_dp) cycle
+      ndotl = max(0.0_dp, nx * dirs(1, k) + ny * dirs(3, k) + &
+                  nz * dirs(2, k))
+      hx = dirs(1, k); hy = dirs(3, k); hz = dirs(2, k) + 1.0_dp
+      inv = 1.0_dp / sqrt(hx * hx + hy * hy + hz * hz)
+      hx = hx * inv; hy = hy * inv; hz = hz * inv
+      ndoth = max(0.0_dp, nx * hx + ny * hy + nz * hz)
+      espec = ggx_d(ndoth, 0.12_dp) * fresnel_schlick( &
+        max(0.0_dp, hx * dirs(1, k) + hy * dirs(3, k) + &
+            hz * dirs(2, k)), f0_agua()) &
+        / max(1.0e-6_dp, 4.0_dp * ndotv) * ndotl
+      espec_rgb = espec_rgb + cores(:, k) * espec * peso_sol
+      direta_rgb = direta_rgb + cores(:, k) * ndotl * peso_sol
+    end do
     ! Reflexo do ceu fisico precomputado uma vez por geracao no zenite.
-    r = 0.05_dp + fres * ceu_ref_tom(1) * 18.0_dp + espec * 1.6_dp
-    g = 0.30_dp + fres * ceu_ref_tom(2) * 18.0_dp + espec * 1.5_dp
-    b = 0.48_dp + fres * ceu_ref_tom(3) * 18.0_dp + espec * 1.2_dp
+    r = 0.05_dp + fres * ceu_ref_tom(1) * 18.0_dp + espec_rgb(1) * 1.6_dp
+    g = 0.30_dp + fres * ceu_ref_tom(2) * 18.0_dp + espec_rgb(2) * 1.5_dp
+    b = 0.48_dp + fres * ceu_ref_tom(3) * 18.0_dp + espec_rgb(3) * 1.2_dp
     r = r * (0.82_dp + 0.36_dp * detalhe)
     g = g * (0.82_dp + 0.36_dp * detalhe)
     b = b * (0.82_dp + 0.36_dp * detalhe)
-    r = r * (0.55_dp + 0.45_dp * ndotl)
-    g = g * (0.55_dp + 0.45_dp * ndotl)
-    b = b * (0.55_dp + 0.45_dp * ndotl)
+    r = r * (0.55_dp + 0.45_dp * min(1.25_dp, direta_rgb(1)))
+    g = g * (0.55_dp + 0.45_dp * min(1.25_dp, direta_rgb(2)))
+    b = b * (0.55_dp + 0.45_dp * min(1.25_dp, direta_rgb(3)))
     espuma = max(0.0_dp, (h_m - 0.30_dp) * 1.8_dp) * detalhe
     r = r + espuma * 0.5_dp; g = g + espuma * 0.55_dp; b = b + espuma * 0.5_dp
   end subroutine pixel_agua
 
-  pure subroutine pixel_iluminacao(u, v, lx, ly, lz, semente, r, g, b)
+  subroutine pixel_iluminacao(u, v, lx, ly, lz, semente, r, g, b)
     real(dp), intent(in) :: u, v, lx, ly, lz
     integer(c_int64_t), intent(in) :: semente
     real(dp), intent(out) :: r, g, b
     real(dp) :: h, dhdu, dhdv, nx, ny, nz, inv, ndotl, escala
+    real(dp) :: dirs(3, ASTRO_MAX_SOIS), irrads(ASTRO_MAX_SOIS)
+    real(dp) :: cores(3, ASTRO_MAX_SOIS), direta_rgb(3), peso_sol, elev_k
+    integer :: n_sois, k
     ! Relevo artistico: gradiente do campo escalado para normal.
     real(dp), parameter :: RELEVO = 0.55_dp
     call cor_do_tipo(u, v, semente, r, g, b, h, dhdu, dhdv)
     inv = 1.0_dp / sqrt((RELEVO * dhdu)**2 + (RELEVO * dhdv)**2 + 1.0_dp)
     nx = -RELEVO * dhdu * inv; ny = -RELEVO * dhdv * inv; nz = inv
-    ndotl = max(0.0_dp, nx * lx + ny * ly + nz * lz)
-    ! Lambert: saida = albedo/pi * irradiancia * ndotl, mais ambiente
-    ! hemisferico artistico. O fator pi da exposicao cancela o /pi e
-    ! fica declarado; a conservacao vale para a BRDF, ver validacao.
-    escala = 0.30_dp + PI * brdf_lambert(1.0_dp) * ndotl * max(0.0_dp, lz + 0.25_dp)
-    r = r * escala; g = g * escala; b = b * escala
+    ! Lambert somado por sol: Ld = rho/pi soma Ek Vk max(0,N.sk),
+    ! aqui sem Vk porque o tile nao tem terreno; com Vk e no
+    ! gerar_campos_sois. Ambiente hemisferico artistico declarado.
+    call sois_efetivos([lx, lz, ly], dirs, irrads, cores, n_sois)
+    direta_rgb = 0.0_dp
+    do k = 1, n_sois
+      elev_k = asin(max(-1.0_dp, min(1.0_dp, dirs(2, k))))
+      if (elev_k <= -0.27_dp * PI / 180.0_dp) cycle
+      peso_sol = irrads(k) / E_SOL * fracao_disco_sol(elev_k)
+      ndotl = max(0.0_dp, nx * dirs(1, k) + ny * dirs(3, k) + &
+                  nz * dirs(2, k))
+      direta_rgb = direta_rgb + cores(:, k) * PI * &
+        brdf_lambert(1.0_dp) * ndotl * peso_sol * &
+        max(0.0_dp, dirs(2, k) + 0.25_dp)
+    end do
+    escala = 0.30_dp
+    r = r * (escala + direta_rgb(1))
+    g = g * (escala + direta_rgb(2))
+    b = b * (escala + direta_rgb(3))
   end subroutine pixel_iluminacao
 
   ! Superficie de agua da Ishtar a partir dos campos que ela pode usar:
@@ -2780,6 +3066,119 @@ contains
     !$omp end parallel do
   end subroutine gerar_campos
 
+  ! Tipo iluminado somando a direta de cada sol, receita dos
+  ! amigos em 2026-12-29: para cada sol k com elevacao maior que
+  ! -0,27 grau, Vk e a fracao do disco visivel na celula, sombra
+  ! de terreno e copas daquele sol calculada por quem chama, e
+  ! Ld = rho/pi soma_k Ek Tatm,k Tnuvem,k Vk max(0, N.sk). Tatm e
+  ! Tnuvem entram dobrados na intensidade relativa que quem chama
+  ! entrega, declaracao do EET. Um sol branco de intensidade 1
+  ! reproduz o gerar_campos iluminado de antes, byte a byte no
+  ! mesmo build. Ambiente hemisferico pelo sol mais alto.
+  subroutine gerar_campos_sois(n, mundo_m, mar_m, height, river, temp, &
+                               humid, mask, n_sois, elevs, azims, &
+                               intensidades, cores, visibilidades, &
+                               saida, status)
+    integer(c_int), intent(in) :: n, n_sois
+    real(c_double), intent(in) :: mundo_m, mar_m
+    type(c_ptr), intent(in) :: height, river, temp, humid, mask, saida
+    type(c_ptr), intent(in) :: elevs, azims, intensidades, cores
+    type(c_ptr), intent(in) :: visibilidades
+    integer(c_int), intent(out) :: status
+    real(c_float), pointer :: fh(:), fr(:), ft(:), fu(:)
+    real(c_float), pointer :: fe(:), fa(:), fi(:), fc(:), fv(:)
+    real(c_float), allocatable, target :: nivel(:), prof(:)
+    integer(c_int) :: status_sup
+    integer(1), pointer :: fm(:), px(:)
+    integer :: i, j, i0, i1, j0, j1, idx, k, ns
+    real(dp) :: celula, h, agua_nivel, rio, temperatura, umidade
+    real(dp) :: dhdx, dhdy, incl, r, g, b, nx, ny, nz, inv
+    real(dp) :: ambiente, lz_max, direta(3), lx, ly, lz, ndotl, peso
+    status = 0_c_int
+    if (n <= 1 .or. n_sois < 1 .or. n_sois > ASTRO_MAX_SOIS) then
+      status = 1_c_int; return
+    end if
+    ns = int(n_sois)
+    call c_f_pointer(height, fh, [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(river, fr, [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(temp, ft, [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(humid, fu, [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(mask, fm, [int(n, c_int64_t) * int(n, c_int64_t)])
+    call c_f_pointer(elevs, fe, [ns])
+    call c_f_pointer(azims, fa, [ns])
+    call c_f_pointer(intensidades, fi, [ns])
+    call c_f_pointer(cores, fc, [3 * ns])
+    call c_f_pointer(visibilidades, fv, &
+                     [int(ns, c_int64_t) * int(n, c_int64_t) * &
+                      int(n, c_int64_t)])
+    call c_f_pointer(saida, px, [int(n, c_int64_t) * int(n, c_int64_t) * 4_c_int64_t])
+    allocate(nivel(int(n, c_int64_t) * int(n, c_int64_t)), &
+             prof(int(n, c_int64_t) * int(n, c_int64_t)))
+    call superficie_agua(n, mundo_m, mar_m, height, river, mask, &
+                         c_loc(nivel), c_loc(prof), status_sup)
+    if (status_sup /= 0_c_int) then
+      status = status_sup; return
+    end if
+    celula = mundo_m / real(n - 1, dp)
+    lz_max = -1.0_dp
+    do k = 1, ns
+      lz_max = max(lz_max, sin(real(fe(k), dp)))
+    end do
+    ambiente = 0.30_dp * max(0.08_dp, min(1.0_dp, lz_max + 0.35_dp))
+    !$omp parallel do schedule(static) collapse(2) &
+    !$omp& private(i, j, i0, i1, j0, j1, idx, k, h, agua_nivel, rio, &
+    !$omp& temperatura, umidade, dhdx, dhdy, incl, r, g, b, nx, ny, nz, &
+    !$omp& inv, direta, lx, ly, lz, ndotl, peso) &
+    !$omp& if(int(n, c_int64_t) * int(n, c_int64_t) > 16384_c_int64_t)
+    do j = 0, n - 1
+      do i = 0, n - 1
+        idx = j * n + i + 1
+        if (fm(idx) == 0_1) then
+          r = 0.05_dp; g = 0.05_dp; b = 0.08_dp
+        else
+          h = real(fh(idx), dp)
+          agua_nivel = real(nivel(idx), dp)
+          rio = limitar(real(fr(idx), dp))
+          temperatura = limitar(real(ft(idx), dp))
+          umidade = limitar(real(fu(idx), dp))
+          i0 = max(0, i - 1); i1 = min(n - 1, i + 1)
+          j0 = max(0, j - 1); j1 = min(n - 1, j + 1)
+          dhdx = (real(fh(j * n + i1 + 1), dp) - real(fh(j * n + i0 + 1), dp)) / &
+                 (real(i1 - i0, dp) * celula)
+          dhdy = (real(fh(j1 * n + i + 1), dp) - real(fh(j0 * n + i + 1), dp)) / &
+                 (real(j1 - j0, dp) * celula)
+          incl = sqrt(dhdx * dhdx + dhdy * dhdy)
+          call cor_campos(h, agua_nivel, mar_m, rio, temperatura, umidade, incl, r, g, b)
+          inv = 1.0_dp / sqrt(dhdx * dhdx + dhdy * dhdy + 1.0_dp)
+          nx = -dhdx * inv; ny = -dhdy * inv; nz = inv
+          direta = 0.0_dp
+          do k = 1, ns
+            if (real(fe(k), dp) <= -0.27_dp * PI / 180.0_dp) cycle
+            lx = cos(real(fe(k), dp)) * cos(real(fa(k), dp))
+            ly = cos(real(fe(k), dp)) * sin(real(fa(k), dp))
+            lz = sin(real(fe(k), dp))
+            ndotl = max(0.0_dp, nx * lx + ny * ly + nz * lz)
+            peso = PI * brdf_lambert(1.0_dp) * ndotl * &
+                   max(0.0_dp, lz) * real(fi(k), dp) * &
+                   real(fv((k - 1) * n * n + idx), dp)
+            direta(1) = direta(1) + peso * real(fc((k - 1) * 3 + 1), dp)
+            direta(2) = direta(2) + peso * real(fc((k - 1) * 3 + 2), dp)
+            direta(3) = direta(3) + peso * real(fc((k - 1) * 3 + 3), dp)
+          end do
+          r = r * (ambiente + direta(1))
+          g = g * (ambiente + direta(2))
+          b = b * (ambiente + direta(3))
+        end if
+        px((idx - 1) * 4 + 1) = int(limitar(r) * 255.0_dp, 1)
+        px((idx - 1) * 4 + 2) = int(limitar(g) * 255.0_dp, 1)
+        px((idx - 1) * 4 + 3) = int(limitar(b) * 255.0_dp, 1)
+        px((idx - 1) * 4 + 4) = int(-1, 1)
+      end do
+    end do
+    !$omp end parallel do
+    deallocate(nivel, prof)
+  end subroutine gerar_campos_sois
+
   pure subroutine cor_campos(h, agua_nivel, mar_m, rio, temperatura, umidade, incl, r, g, b)
     real(dp), intent(in) :: h, agua_nivel, mar_m, rio, temperatura, umidade, incl
     real(dp), intent(out) :: r, g, b
@@ -2887,7 +3286,8 @@ contains
   ! adiante ja esta calculado. Fora da regiao nao oclui: sombra longa
   ! de fora pede halo de quem chama, declarado. Penumbra suave por
   ! logistica na diferenca de altura, largura artistica declarada.
-  ! Noite, elevacao menor ou igual a zero: visibilidade zero.
+  ! Sol com elevacao ate -0,27 grau ainda entra, disco parcial
+  ! pela fracao_disco_sol; abaixo disso visibilidade zero.
   subroutine sombra_solar(n, mundo_m, height, mask, sol_elev, sol_azim, &
                           visibilidade, status)
     integer(c_int), intent(in) :: n
@@ -2909,7 +3309,7 @@ contains
     call c_f_pointer(visibilidade, fvis, &
                      [int(n, c_int64_t) * int(n, c_int64_t)])
     elev = real(sol_elev, dp)
-    if (elev <= 0.0_dp) then
+    if (elev <= -0.27_dp * PI / 180.0_dp) then
       fvis = 0.0_c_float
       return
     end if
@@ -2923,7 +3323,7 @@ contains
     dist_occ = 0.0_dp
     celula = mundo_m / real(n - 1, dp)
     dx = cos(real(sol_azim, dp)); dy = sin(real(sol_azim, dp))
-    tang = tan(min(elev, 1.45_dp))
+    tang = tan(min(max(elev, 0.0_dp), 1.45_dp))
     if (dx >= 0.0_dp) then
       i_ini = n - 1; i_fim = 0; i_passo = -1
     else
@@ -2964,7 +3364,7 @@ contains
         if (fm(idx) == 0_1) then
           fvis(idx) = 0.0_c_float
         else
-          fvis(idx) = real(1.0_dp / (1.0_dp + &
+          fvis(idx) = real(fracao_disco_sol(elev) / (1.0_dp + &
             exp(max(-60.0_dp, min(60.0_dp, (adiante - h(idx)) / largura)))), &
             c_float)
         end if
@@ -3717,6 +4117,40 @@ function ishtar_gerar_campos(n, mundo_m, mar_m, height, river, temp, humid, &
   call gerar_campos(n, mundo_m, mar_m, height, river, temp, humid, &
                     mask, iluminar, sol_elev, sol_azim, saida, status)
 end function ishtar_gerar_campos
+
+! Tipo iluminado somando sois: elevs, azims e intensidades f32
+! por sol, cores f32 RGB por sol, visibilidades f32 n_sois*n*n
+! com Vk de cada sol por celula.
+function ishtar_gerar_campos_sois(n, mundo_m, mar_m, height, river, &
+    temp, humid, mask, n_sois, elevs, azims, intensidades, cores, &
+    visibilidades, saida) bind(C, name="ishtar_gerar_campos_sois") &
+    result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr
+  use ishtar_nucleo, only: gerar_campos_sois
+  integer(c_int), value :: n, n_sois
+  real(c_double), value :: mundo_m, mar_m
+  type(c_ptr), value :: height, river, temp, humid, mask, saida
+  type(c_ptr), value :: elevs, azims, intensidades, cores, visibilidades
+  integer(c_int) :: status
+  call gerar_campos_sois(n, mundo_m, mar_m, height, river, temp, &
+                         humid, mask, n_sois, elevs, azims, &
+                         intensidades, cores, visibilidades, saida, &
+                         status)
+end function ishtar_gerar_campos_sois
+
+! Vk do observador por sol, f64[4], para o raio crepuscular.
+function ishtar_definir_visibilidade_sois(vk) &
+    bind(C, name="ishtar_definir_visibilidade_sois") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, &
+       c_f_pointer
+  use ishtar_nucleo, only: definir_visibilidade_sois, dp
+  type(c_ptr), value :: vk
+  integer(c_int) :: status
+  real(c_double), pointer :: fv(:)
+  call c_f_pointer(vk, fv, [4])
+  call definir_visibilidade_sois(real(fv, dp))
+  status = 0_c_int
+end function ishtar_definir_visibilidade_sois
 
 ! Superficie de agua da Ishtar: nivel e profundidade f32 n*n, sem
 ! receber o campo water do Enki.

@@ -581,7 +581,7 @@ por cento do disco e intensidade caindo na mesma fracao.
 
 Limites: orbitas de dois corpos sem perturbacao mutua, sois e
 planeta em torno do baricentro sem resolver massa de verdade,
-lua nao ilumina nuvem nem terreno, estrela nao e atenuada pela
+lua ilumina atmosfera e nuvem pelo luar declarado, sem sombra propria, estrela nao e atenuada pela
 poeira da galaxia, nebulosa em esfera declarada e nao campo
 livre, e a apresentacao artistica do ceu satura o fundo como
 satura o resto. Perguntas para os amigos e para a Haruna:
@@ -597,3 +597,60 @@ do mundo no Temenanki ou continua parametro do pedido.
 - Exposicao, gama e ganhos de canal.
 - Backend GPU atras da C ABI, com a validacao como contrato.
 - Formato final do pacote e tipo de mensagem no Temenanki-Server.
+
+## Composicao, sombra por sol, editor e relogio, 2026-12-29
+
+Correcao dos amigos trazida por Mateus, credito generico.
+Composicao do fundo para a frente, mapeamento de cor uma
+unica vez no final. Espaco fora da atmosfera: estrelas,
+galaxia e nebulosas em panorama inercial, lua escondendo
+atras, sol por cima, dois astros sobrepostos vale o mais
+proximo. Ar e nuvem compoem com transmitancias na mesma
+ordem da marcha unica dos amigos, passos curtos dentro das
+camadas de nuvem e longos fora; declarado: as marchas de
+atmosfera e nuvem continuam separadas e compostas por
+transmitancia, nao fundidas literalmente em uma marcha so.
+Fundo da marcha e superficie ou fundo de astros. Exposicao
+automatica pela media logaritmica da luminancia,
+k preso entre 0,20 e 3,0 vezes a exposicao manual do
+editor, suavizado entre geracoes para nao piscar, kmax
+impedindo noite clara como dia. Pixel final
+255 (1 - exp(-k L))^(1/2,2), cores fortes claras e
+chamativas como apresentacao declarada depois da fisica,
+misturadas pelo controle de cor forte do editor, 0 so
+fisica mapeada e 1 apresentacao cheia. ISHTAR_EXPOSICAO_FIXA=1
+fixa k em 1 para teste de equivalencia.
+
+Sombra por sol removendo o limite declarado anterior: para
+cada sol k acima de -0,27 grau, varredura de horizonte no
+azimute dele, Hs,k(i) = max(z(i), Hs,k(i-1) - ds tan
+theta_k), Vk fracao do disco visivel com rampa suave de
+-0,27 a +0,27 grau. Luz direta somada
+Ld = rho/pi soma_k Ek Tatm,k Tnuvem,k Vk max(0, N.sk).
+Mesmo Vk entra na agua, em Esol e no brilho, e nos raios
+crepusculares da atmosfera e da nuvem, para segundo sol
+atras de morro nao iluminar atraves dele. Custo linear com
+o numero de sois. Cache de sombra do EET recalcula so
+quando o sol move mais de 0,25 grau. Luar entra na soma de
+fontes da atmosfera e da nuvem com irradiancia artistica
+declarada, 0,015 do sol vezes ganho, fase e albedo, cor
+azulada forte, sem sombra propria da lua.
+
+Editor de ceu completo nas interfaces da Ishtar e do EET,
+persistido, com CLI equivalente e chave de cache incluindo
+tudo: quantidade de sois de 1 a 4, luas de 0 a 4,
+intensidade de galaxia, nebulosa, estrelas e luar,
+exposicao, cor forte artistica, clima e tempo acelerado.
+Valores padrao vem dos presets. Limites validados no Rust
+antes do Fortran.
+
+Validacao nova: fracao do disco nos limites, luz direta
+somada por sol com Vk contra a formula, vale entre dois
+morros com sois em azimutes opostos sombreado dos dois no
+fundo e iluminado por um na encosta, segundo sol atras de
+morro sem feixe, polo do panorama sem leque ao olhar para
+cima, exposicao alvo presa, segundo sol com luminosidade
+zero devolvendo o ceu anterior exato com exposicao fixa e
+mesma semente, luar no zenite acima de zero contra zero
+sem lua. Custo de sombra medido no EET crescendo com o
+numero de sois, linear na faixa medida.

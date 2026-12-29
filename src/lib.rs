@@ -330,6 +330,12 @@ pub struct Astronomia {
     /// Ampliacao artistica declarada dos discos no panorama.
     pub escala_disco_sol: f64,
     pub escala_disco_lua: f64,
+    /// Editor de ceu: ganho do luar na soma do ar e da nuvem.
+    pub ganho_luar: f64,
+    /// Multiplicador manual do k de exposicao automatica.
+    pub exposicao: f64,
+    /// Forca da cor artistica depois da fisica, 0 a 1.
+    pub cor_forte: f64,
 }
 
 impl Astronomia {
@@ -369,6 +375,9 @@ impl Astronomia {
             ganho_nebulosa: 0.55,
             escala_disco_sol: 4.0,
             escala_disco_lua: 6.0,
+            ganho_luar: 1.0,
+            exposicao: 1.0,
+            cor_forte: 1.0,
         }
     }
 
@@ -422,6 +431,62 @@ impl Astronomia {
         }
     }
 
+    /// Editor de ceu: troca a quantidade de sois e luas, 1 a 4
+    /// sois e 0 a 4 luas, preenchendo os novos com orbitas
+    /// variadas declaradas e mantendo os que ja existiam.
+    pub fn com_quantidades(mut self, n_sois: usize, n_luas: usize) -> Astronomia {
+        let incl = self.inclinacao_eixo_rad;
+        self.n_sois = n_sois.clamp(1, 4);
+        self.n_luas = n_luas.min(4);
+        for i in 0..self.n_sois {
+            if self.sois[i].luminosidade <= 0.0 {
+                let f = i as f64;
+                self.sois[i] = SolAstro {
+                    orbita: Orbita {
+                        a: 0.18 + 0.22 * f, e: 0.08, periodo_dias: 56.0 + 90.0 * f,
+                        t0_dias: 28.0 * f, inclinacao_rad: incl,
+                        nodo_rad: 0.4 * f, arg_peri_rad: 0.0,
+                    },
+                    luminosidade: 0.55 / (1.0 + 0.4 * f),
+                    temp_k: 4800.0 - 500.0 * f,
+                    raio_km: 500_000.0,
+                };
+            }
+        }
+        for i in 0..self.n_luas {
+            if self.luas[i].orbita.a <= 0.0 {
+                let f = i as f64;
+                self.luas[i] = LuaAstro {
+                    orbita: Orbita {
+                        a: 384_400.0 * (1.0 + 0.55 * f), e: 0.05,
+                        periodo_dias: 27.32 * (1.0 + 0.8 * f),
+                        t0_dias: 9.0 * f, inclinacao_rad: 0.089 + 0.05 * f,
+                        nodo_rad: 0.5 + 0.7 * f, arg_peri_rad: 0.0,
+                    },
+                    raio_km: 1737.0 / (1.0 + 0.3 * f),
+                    albedo: 0.20,
+                };
+            }
+        }
+        self
+    }
+
+    /// Limites validados do editor de ceu, aplicados em toda
+    /// entrada de interface e CLI.
+    pub fn validar_editor(&mut self) {
+        self.n_sois = self.n_sois.clamp(1, 4);
+        self.n_luas = self.n_luas.min(4);
+        self.n_estrelas = self.n_estrelas.min(60_000);
+        self.ganho_estrelas = self.ganho_estrelas.clamp(0.0, 4.0);
+        self.ganho_galaxia = self.ganho_galaxia.clamp(0.0, 1.0);
+        self.ganho_nebulosa = self.ganho_nebulosa.clamp(0.0, 4.0);
+        self.ganho_luar = self.ganho_luar.clamp(0.0, 8.0);
+        self.exposicao = self.exposicao.clamp(0.05, 20.0);
+        self.cor_forte = self.cor_forte.clamp(0.0, 1.0);
+        self.escala_disco_sol = self.escala_disco_sol.clamp(0.5, 12.0);
+        self.escala_disco_lua = self.escala_disco_lua.clamp(0.5, 16.0);
+    }
+
     pub fn presets() -> [&'static str; 5] {
         ["noite-limpa", "dois-sois", "lua-cheia", "galaxia",
          "por-do-sol-lua"]
@@ -453,11 +518,13 @@ impl Astronomia {
             lua.orbita.vetor(&mut v);
             v.extend([lua.raio_km, lua.albedo]);
         }
+        // Editor de ceu no fim do vetor: luar, exposicao, cor forte.
+        v.extend([self.ganho_luar, self.exposicao, self.cor_forte]);
         v
     }
 
-    fn chave_bits(&self) -> [u64; 96] {
-        let mut bits = [0u64; 96];
+    fn chave_bits(&self) -> [u64; 104] {
+        let mut bits = [0u64; 104];
         let mut valores = vec![
             self.t_dias, self.latitude_rad, self.inclinacao_eixo_rad,
             self.dia_horas, self.fase_rotacao_rad,
@@ -477,6 +544,7 @@ impl Astronomia {
             lua.orbita.vetor(&mut valores);
             valores.extend([lua.raio_km, lua.albedo]);
         }
+        valores.extend([self.ganho_luar, self.exposicao, self.cor_forte]);
         for (i, valor) in valores.iter().enumerate() {
             bits[i] = valor.to_bits();
         }
@@ -591,6 +659,45 @@ pub fn limpar_astronomia() {
     unsafe { ishtar_astronomia_limpar() };
 }
 
+extern "C" {
+    fn ishtar_definir_visibilidade_sois(vk: *const f64) -> c_int;
+}
+
+/// Vk do observador por sol, fracao do disco visivel atras do
+/// terreno e das copas na celula da camera, receita dos amigos
+/// em 2026-12-29. Entra no raio crepuscular da atmosfera e da
+/// nuvem de cada sol, para o segundo sol nao iluminar atraves
+/// do morro no feixe. Sem chamar, vale 1 para todos.
+pub fn definir_visibilidade_sois(vk: &[f64]) {
+    let mut vetor = [1.0f64; 4];
+    for (i, v) in vk.iter().take(4).enumerate() {
+        vetor[i] = v.clamp(0.0, 1.0);
+    }
+    unsafe { ishtar_definir_visibilidade_sois(vetor.as_ptr()) };
+}
+
+/// Fracao do disco solar acima do horizonte, raio angular de
+/// 0,27 grau: sol com elevacao maior que -0,27 grau entra na
+/// soma com disco parcial, acima de +0,27 vale 1 exato. Mesma
+/// rampa suave do nucleo Fortran, para quem chama decidir quais
+/// sois precisam de mapa de sombra.
+pub fn fracao_disco_sol(elevacao_rad: f64) -> f64 {
+    let raio = 0.27f64.to_radians();
+    let t = ((elevacao_rad + raio) / (2.0 * raio)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Um sol para iluminar campos somando contribuicoes: direcao,
+/// intensidade relativa ao sol de referencia, ja com Tatm e
+/// Tnuvem dobrados por quem chama, e cor RGB normalizada.
+#[derive(Clone, Copy, Debug)]
+pub struct SolIluminacao {
+    pub elevacao_rad: f32,
+    pub azimute_rad: f32,
+    pub intensidade_relativa: f32,
+    pub cor: [f32; 3],
+}
+
 /// Acertos e faltas do cache do panorama inercial do fundo de
 /// estrelas, galaxia e nebulosa no nucleo.
 pub fn cache_panorama_astros() -> (u64, u64) {
@@ -614,6 +721,10 @@ pub struct Pedido {
     /// Astronomia do ceu: com ela, a efemeride posiciona sois e
     /// luas e sol_elev e sol_azim nao mandam mais no ceu.
     pub astronomia: Option<Astronomia>,
+    /// Vk do observador por sol para o raio crepuscular, fracao
+    /// do disco visivel atras do terreno e das copas. Padrao 1.
+    /// Entra na chave do cache quantizado em 0,05.
+    pub vis_feixe: [f64; 4],
 }
 
 impl Pedido {
@@ -629,6 +740,7 @@ impl Pedido {
             genero_nuvem: GeneroNuvem::Cumulus,
             tempo_atm: None,
             astronomia: None,
+            vis_feixe: [1.0; 4],
         }
     }
     fn chave(&self) -> Chave {
@@ -643,6 +755,7 @@ impl Pedido {
             genero_nuvem: self.genero_nuvem,
             tempo_atm: self.tempo_atm.map(|t| t.chave_bits()),
             astronomia: self.astronomia.map(|a| a.chave_bits()),
+            vis_feixe: self.vis_feixe.map(|v| (v.clamp(0.0, 1.0) * 20.0).round() as i64),
         }
     }
 }
@@ -658,7 +771,8 @@ struct Chave {
     sol_azim: u32,
     genero_nuvem: GeneroNuvem,
     tempo_atm: Option<[u64; 20]>,
-    astronomia: Option<[u64; 96]>,
+    astronomia: Option<[u64; 104]>,
+    vis_feixe: [i64; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -722,6 +836,7 @@ pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
             pedido.sol_elev as f64
         }
     };
+    definir_visibilidade_sois(&pedido.vis_feixe);
     if pedido.genero_nuvem == GeneroNuvem::Tempo {
         if let Some(tempo) = &pedido.tempo_atm {
             definir_tempo_atm(tempo, elev_tempo);
@@ -897,6 +1012,23 @@ pub struct CamposEnki<'a> {
 }
 
 extern "C" {
+    fn ishtar_gerar_campos_sois(
+        n: c_int,
+        mundo_m: f64,
+        mar_m: f64,
+        height: *const c_void,
+        river: *const c_void,
+        temp: *const c_void,
+        humid: *const c_void,
+        mask: *const c_void,
+        n_sois: c_int,
+        elevs: *const c_float,
+        azims: *const c_float,
+        intensidades: *const c_float,
+        cores: *const c_float,
+        visibilidades: *const c_float,
+        saida: *mut c_void,
+    ) -> c_int;
     fn ishtar_gerar_campos(
         n: c_int,
         mundo_m: f64,
@@ -1497,6 +1629,75 @@ fn gerar_campos_modo(
             genero_nuvem: GeneroNuvem::SemNuvem,
             tempo_atm: None,
             astronomia: None,
+            vis_feixe: [1.0; 4],
+        },
+        rgba,
+        tempo_geracao: inicio.elapsed(),
+    })
+}
+
+/// Tipo iluminado somando a direta de cada sol, receita dos
+/// amigos em 2026-12-29: Ld = rho/pi soma_k Ek Tatm,k Tnuvem,k
+/// Vk max(0, N.sk), com Vk a fracao do disco k visivel por
+/// celula, sombra de terreno e copas daquele sol. Um sol branco
+/// de intensidade 1 com a visibilidade dele reproduz o caminho
+/// iluminado de antes.
+pub fn gerar_campos_sois(
+    campos: &CamposEnki,
+    sois: &[SolIluminacao],
+    visibilidades: &[Vec<f32>],
+) -> Result<Textura, String> {
+    let nn = conferir_campos(campos)?;
+    if sois.is_empty() || sois.len() > 4 || visibilidades.len() != sois.len() {
+        return Err("gerar_campos_sois precisa de 1 a 4 sois e uma visibilidade por sol".to_string());
+    }
+    for vis in visibilidades {
+        if vis.len() != nn {
+            return Err("visibilidade de sol com tamanho diferente da grade".to_string());
+        }
+    }
+    let elevs: Vec<f32> = sois.iter().map(|s| s.elevacao_rad).collect();
+    let azims: Vec<f32> = sois.iter().map(|s| s.azimute_rad).collect();
+    let intens: Vec<f32> = sois.iter().map(|s| s.intensidade_relativa).collect();
+    let cores: Vec<f32> = sois.iter().flat_map(|s| s.cor).collect();
+    let vis_junta: Vec<f32> = visibilidades.iter().flat_map(|v| v.iter().copied()).collect();
+    let inicio = Instant::now();
+    let mut rgba = vec![0u8; nn * 4];
+    let status = unsafe {
+        ishtar_gerar_campos_sois(
+            campos.n as c_int,
+            campos.mundo_m,
+            campos.mar_m,
+            campos.height.as_ptr() as *const c_void,
+            campos.river.as_ptr() as *const c_void,
+            campos.temp.as_ptr() as *const c_void,
+            campos.humid.as_ptr() as *const c_void,
+            campos.mask.as_ptr() as *const c_void,
+            sois.len() as c_int,
+            elevs.as_ptr(),
+            azims.as_ptr(),
+            intens.as_ptr(),
+            cores.as_ptr(),
+            vis_junta.as_ptr(),
+            rgba.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status != 0 {
+        return Err(format!("nucleo Fortran retornou status {status} nos campos por sol"));
+    }
+    Ok(Textura {
+        pedido: Pedido {
+            tipo: Tipo::Iluminacao,
+            semente: 0,
+            largura: campos.n as u32,
+            altura: campos.n as u32,
+            tempo: 0.0,
+            sol_elev: sois[0].elevacao_rad,
+            sol_azim: sois[0].azimute_rad,
+            genero_nuvem: GeneroNuvem::SemNuvem,
+            tempo_atm: None,
+            astronomia: None,
+            vis_feixe: [1.0; 4],
         },
         rgba,
         tempo_geracao: inicio.elapsed(),

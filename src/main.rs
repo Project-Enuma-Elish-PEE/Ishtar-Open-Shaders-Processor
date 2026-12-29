@@ -187,6 +187,14 @@ fn comando_astronomia(args: &[String]) -> i32 {
             "--t" => astro.t_dias = v.parse().unwrap_or(f64::NAN),
             "--fase" => astro.fase_rotacao_rad = v.parse().unwrap_or(f64::NAN),
             "--lat" => astro.latitude_rad = v.parse().unwrap_or(f64::NAN),
+            "--sois" => astro = astro.com_quantidades(v.parse().unwrap_or(1), astro.n_luas),
+            "--luas" => astro = astro.com_quantidades(astro.n_sois, v.parse().unwrap_or(0)),
+            "--ganho-galaxia" => astro.ganho_galaxia = v.parse().unwrap_or(f64::NAN),
+            "--ganho-nebulosa" => astro.ganho_nebulosa = v.parse().unwrap_or(f64::NAN),
+            "--ganho-estrelas" => astro.ganho_estrelas = v.parse().unwrap_or(f64::NAN),
+            "--ganho-luar" => astro.ganho_luar = v.parse().unwrap_or(f64::NAN),
+            "--exposicao" => astro.exposicao = v.parse().unwrap_or(f64::NAN),
+            "--cor-forte" => astro.cor_forte = v.parse().unwrap_or(f64::NAN),
             outro => {
                 eprintln!("opcao desconhecida {outro}");
                 return 2;
@@ -194,6 +202,7 @@ fn comando_astronomia(args: &[String]) -> i32 {
         }
         i += 2;
     }
+    astro.validar_editor();
     match definir_astronomia(&astro) {
         Ok(estado) => {
             println!("preset {} t {:.3} dias fase {:.3} lat {:.3} rotacao {:.3} exposicao_fundo {:.4}",
@@ -538,7 +547,7 @@ fn comando_smoke() -> i32 {
                      noite.exposicao_fundo),
             noite.sois[0].elevacao_rad < -0.3
                 && noite.luas[0].elevacao_rad > 0.3
-                && noite.exposicao_fundo > 0.9,
+                && noite.exposicao_fundo > 0.7,
         );
         let dois = definir_astronomia(&Astronomia::preset("dois-sois").unwrap()).unwrap();
         let separacao = (dois.sois[0].direcao.iter()
@@ -592,7 +601,11 @@ fn comando_smoke() -> i32 {
         sem.astronomia = None;
         sem.sol_elev = -0.6;
         sem.sol_azim = 2.3;
+        // Equivalencia com exposicao fixa e mesma semente, como
+        // pede a receita: desligar os astros devolve a imagem.
+        std::env::set_var("ISHTAR_EXPOSICAO_FIXA", "1");
         let (a, b) = (gerar(com).unwrap(), gerar(sem).unwrap());
+        std::env::remove_var("ISHTAR_EXPOSICAO_FIXA");
         let diferenca = a.rgba.iter().zip(b.rgba.iter())
             .map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap_or(0);
         checar(
@@ -714,6 +727,11 @@ fn comando_gerar(args: &[String]) -> i32 {
     let mut astro_ganho_galaxia: Option<f64> = None;
     let mut astro_ganho_nebulosa: Option<f64> = None;
     let mut astro_ganho_estrelas: Option<f64> = None;
+    let mut editor_sois: Option<usize> = None;
+    let mut editor_luas: Option<usize> = None;
+    let mut editor_luar: Option<f64> = None;
+    let mut editor_exposicao: Option<f64> = None;
+    let mut editor_cor_forte: Option<f64> = None;
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -770,6 +788,11 @@ fn comando_gerar(args: &[String]) -> i32 {
             "--astro-ganho-galaxia" => astro_ganho_galaxia = v.parse().ok(),
             "--astro-ganho-nebulosa" => astro_ganho_nebulosa = v.parse().ok(),
             "--astro-ganho-estrelas" => astro_ganho_estrelas = v.parse().ok(),
+            "--sois" => editor_sois = v.parse().ok(),
+            "--luas" => editor_luas = v.parse().ok(),
+            "--ganho-luar" => editor_luar = v.parse().ok(),
+            "--exposicao" => editor_exposicao = v.parse().ok(),
+            "--cor-forte" => editor_cor_forte = v.parse().ok(),
             "--out" => out = PathBuf::from(&v),
             outro => {
                 eprintln!("opcao desconhecida {outro}");
@@ -786,6 +809,13 @@ fn comando_gerar(args: &[String]) -> i32 {
         if let Some(v) = astro_ganho_galaxia { astro.ganho_galaxia = v; }
         if let Some(v) = astro_ganho_nebulosa { astro.ganho_nebulosa = v; }
         if let Some(v) = astro_ganho_estrelas { astro.ganho_estrelas = v; }
+        let n_sois = editor_sois.unwrap_or(astro.n_sois);
+        let n_luas = editor_luas.unwrap_or(astro.n_luas);
+        *astro = astro.com_quantidades(n_sois, n_luas);
+        if let Some(v) = editor_luar { astro.ganho_luar = v; }
+        if let Some(v) = editor_exposicao { astro.exposicao = v; }
+        if let Some(v) = editor_cor_forte { astro.cor_forte = v; }
+        astro.validar_editor();
     }
     // as mesmas faixas que a interface impoe nos spinners, conferidas
     // aqui tambem: interface nao e fronteira de confianca

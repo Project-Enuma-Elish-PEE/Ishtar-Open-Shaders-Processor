@@ -98,6 +98,15 @@ public final class IshtarPreview extends JFrame {
         new JCheckBox("Sobrescrever tempo e fase do preset", false);
     private final JSpinner astroT = spin(80.0, -10000.0, 10000.0, 1.0, "0.0");
     private final JSpinner astroFase = spin(0.0, -6.283, 6.283, 0.1, "0.00");
+    // Editor de ceu completo, pedido de Mateus em 2026-12-29.
+    private final JSpinner nSois = spin(2, 1, 4, 1, "0");
+    private final JSpinner nLuas = spin(1, 0, 4, 1, "0");
+    private final JSpinner ganhoGalaxia = spin(0.04, 0.0, 1.0, 0.01, "0.00");
+    private final JSpinner ganhoNebulosa = spin(0.35, 0.0, 4.0, 0.05, "0.00");
+    private final JSpinner ganhoEstrelas = spin(1.0, 0.0, 4.0, 0.05, "0.00");
+    private final JSpinner ganhoLuar = spin(1.0, 0.0, 8.0, 0.1, "0.0");
+    private final JSpinner exposicao = spin(1.0, 0.05, 20.0, 0.05, "0.00");
+    private final JSpinner corForte = spin(1.0, 0.0, 1.0, 0.05, "0.00");
 
     // ---- ações e saída ----
     private final JButton gerar = new JButton("Gerar");
@@ -174,6 +183,14 @@ public final class IshtarPreview extends JFrame {
             Boolean.parseBoolean(cfg.getProperty("astroSobrescrever", "false")));
         astroT.setValue(doubleCfg("astroT", 80.0));
         astroFase.setValue(doubleCfg("astroFase", 0.0));
+        nSois.setValue((int) longCfg("nSois", 2));
+        nLuas.setValue((int) longCfg("nLuas", 1));
+        ganhoGalaxia.setValue(doubleCfg("ganhoGalaxia", 0.04));
+        ganhoNebulosa.setValue(doubleCfg("ganhoNebulosa", 0.35));
+        ganhoEstrelas.setValue(doubleCfg("ganhoEstrelas", 1.0));
+        ganhoLuar.setValue(doubleCfg("ganhoLuar", 1.0));
+        exposicao.setValue(doubleCfg("exposicao", 1.0));
+        corForte.setValue(doubleCfg("corForte", 1.0));
         logFont = (int) longCfg("logFont", 12);
 
         setDefaultCloseOperation(EXIT_ON_CLOSE);
@@ -279,6 +296,14 @@ public final class IshtarPreview extends JFrame {
             String.valueOf(astroSobrescrever.isSelected()));
         cfg.setProperty("astroT", String.valueOf(num(astroT).doubleValue()));
         cfg.setProperty("astroFase", String.valueOf(num(astroFase).doubleValue()));
+        cfg.setProperty("nSois", String.valueOf(num(nSois).intValue()));
+        cfg.setProperty("nLuas", String.valueOf(num(nLuas).intValue()));
+        cfg.setProperty("ganhoGalaxia", String.valueOf(num(ganhoGalaxia).doubleValue()));
+        cfg.setProperty("ganhoNebulosa", String.valueOf(num(ganhoNebulosa).doubleValue()));
+        cfg.setProperty("ganhoEstrelas", String.valueOf(num(ganhoEstrelas).doubleValue()));
+        cfg.setProperty("ganhoLuar", String.valueOf(num(ganhoLuar).doubleValue()));
+        cfg.setProperty("exposicao", String.valueOf(num(exposicao).doubleValue()));
+        cfg.setProperty("corForte", String.valueOf(num(corForte).doubleValue()));
         cfg.setProperty("logFont", String.valueOf(logFont));
     }
 
@@ -409,6 +434,15 @@ public final class IshtarPreview extends JFrame {
         y = row(p, "", astroSobrescrever, y);
         y = row(p, "Tempo (dias)", astroT, y);
         y = row(p, "Fase de rotação (rad)", astroFase, y);
+        y = section(p, "Editor de céu", y);
+        y = row(p, "Quantidade de sóis", nSois, y);
+        y = row(p, "Quantidade de luas", nLuas, y);
+        y = row(p, "Intensidade da galáxia", ganhoGalaxia, y);
+        y = row(p, "Intensidade da nebulosa", ganhoNebulosa, y);
+        y = row(p, "Intensidade das estrelas", ganhoEstrelas, y);
+        y = row(p, "Intensidade do luar", ganhoLuar, y);
+        y = row(p, "Exposição", exposicao, y);
+        y = row(p, "Cor forte artística", corForte, y);
         y = section(p, "Preview", y);
         y = row(p, "", aoVivo, y);
         y = section(p, "Saída", y);
@@ -909,6 +943,21 @@ public final class IshtarPreview extends JFrame {
             "--out", saida.toString()));
         if (comAstro) {
             comando.addAll(List.of("--astronomia", astro));
+            comando.addAll(List.of(
+                "--sois", String.valueOf(num(nSois).intValue()),
+                "--luas", String.valueOf(num(nLuas).intValue()),
+                "--astro-ganho-galaxia",
+                String.format(Locale.ROOT, "%.4f", num(ganhoGalaxia).doubleValue()),
+                "--astro-ganho-nebulosa",
+                String.format(Locale.ROOT, "%.4f", num(ganhoNebulosa).doubleValue()),
+                "--astro-ganho-estrelas",
+                String.format(Locale.ROOT, "%.4f", num(ganhoEstrelas).doubleValue()),
+                "--ganho-luar",
+                String.format(Locale.ROOT, "%.4f", num(ganhoLuar).doubleValue()),
+                "--exposicao",
+                String.format(Locale.ROOT, "%.4f", num(exposicao).doubleValue()),
+                "--cor-forte",
+                String.format(Locale.ROOT, "%.4f", num(corForte).doubleValue())));
             if (astroSobrescrever.isSelected()) {
                 comando.addAll(List.of(
                     "--astro-t",
