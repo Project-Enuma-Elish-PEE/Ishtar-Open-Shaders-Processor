@@ -149,11 +149,22 @@ Adaptacoes declaradas, sem mudar formula:
   fora da sombra da Terra. E o pre-calculo que segura o custo.
 - Transmitancia da vista acumulada passo a passo na marcha do ceu, em
   vez de integral separada por amostra.
-- Passos de nuvem por genero, de 16 a 32, declarados no codigo.
-  Convergencia medida no cumulus contra 128 passos.
-- `tau_s` por quadratura de Simpson por segmento da camada,
-  reaproveitando a densidade do ponto, duas avaliacoes novas por
-  segmento.
+- Passos de nuvem por genero, de 8 a 12, declarados no codigo
+  (otimizacao de 2026-12-28; antes 16 a 32). A convergencia do
+  cumulus contra 128 passos antes da otimizacao esta registrada no
+  README; a perda visual foi comparada contra as amostras anteriores
+  e o usuario calibra o aceite final.
+- `tau_s` por quadratura do ponto medio por segmento da camada, uma
+  avaliacao nova por segmento em vez de duas ou tres da Simpson
+  (otimizacao de 2026-12-28). A transmitancia do observador ate o
+  topo da camada na direcao da vista saiu do laco de passos, e
+  constante no raio.
+- Panorama de ceu pedido com largura maior ou igual a 512 e altura
+  maior ou igual a 256 e calculado em metade de cada eixo e ampliado
+  por bilinear com borda horizontal periodica (emenda do panorama).
+  Pedidos menores, como o preview 192x96, ficam em resolucao cheia.
+  O custo do ceu grande cai por quatro sem mudar a direcao do sol
+  nem o horizonte.
 - Observador dentro da camada, caso do stratus com base em 0,3 km e
   observador em 0,6 km: a marcha usa os segmentos do raio dentro da
   casca esferica da camada, generalizacao geometrica da integral.

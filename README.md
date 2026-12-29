@@ -246,6 +246,36 @@ Saida de `./validar.sh` nesta maquina, tudo passou:
   limpos.
 - Amostras identicas byte a byte com 1 e 4 threads OpenMP nesta maquina.
 
+## Otimizacao de 2026-12-28 (Ishtar)
+
+Medicoes nesta maquina de 8 CPUs (OMP_NUM_THREADS=8, `gfortran 16.2.1
+-O3`), `ishtar gerar --tipo ceu` em 512x256 e 1024x512:
+
+| genero | 512x256 antes | 512x256 depois | 1024x512 antes | 1024x512 depois |
+| --- | --- | --- | --- | --- |
+| cumulus | 484 ms | 92 ms | 1,74 s | 384 ms |
+| altocumulus | 894 ms | 151 ms | 2,96 s | 471 ms |
+| stratocumulus | 1219 ms | 147 ms | 3,87 s | 545 ms |
+
+`./target/release/ishtar bench` depois, ceu 512x256: sem-nuvem 33 ms,
+cirrus 53 ms, cirrocumulus 118 ms, cirrostratus 57 ms, altocumulus
+76 ms, altostratus 53 ms, nimbostratus 35 ms, stratocumulus 98 ms,
+stratus 50 ms, cumulus 63 ms, cumulonimbus 61 ms.
+
+O que mudou no Fortran (`fortran/ishtar.f90`), tudo em
+`docs/CIENCIAS.md`: passos de nuvem por genero de 8 a 12 (antes 16 a
+32); `tau_s` por ponto medio, uma avaliacao nova por segmento (antes
+Simpson com duas ou tres); transmitancia do observador na direcao da
+vista calculada uma vez fora do laco de passos; ceu pedido a partir
+de 512x256 calculado em metade de cada eixo e ampliado por bilinear
+periodico no azimute. A diferenca media de cor contra as imagens
+anteriores em 512x256, mesmo seed 7, sol elev 0,35, azim 0,7: 0,32
+(nimbostratus), 1,6 a 3,1 (cirrus, cirrostratus, altostratus,
+stratocumulus, stratus), 5,0 (cirrocumulus), 7,5 (altocumulus), 9,4
+(cumulus) e 30,4 (cumulonimbus) por canal de 0 a 255; o piso de 1,6
+do sem-nuvem vem do disco do sol borrado pela meia resolucao. O
+aceite visual e do usuario.
+
 ## Desempenho antes e depois
 
 Maquina: VM Linux x86_64, 4 nucleos visiveis de AMD EPYC 9D25, AVX2 e
