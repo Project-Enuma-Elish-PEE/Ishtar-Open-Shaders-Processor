@@ -62,6 +62,136 @@ public final class IshtarPreview extends JFrame {
         "por-do-sol-lua"};
     private static final Path CONFIG = Path.of("ishtar.properties");
 
+    /**
+     * Estado da barra de progresso, puro e testavel sem janela.
+     *
+     * A causa do piscar relatado em 2026-12-29: o timer da agua
+     * pedia preview a cada 180 ms e cada pedido ligava a barra
+     * indeterminada com texto "preview...", cada DONE desligava,
+     * punha 100 e texto com ms, e o pedido pendente religava tudo
+     * no mesmo instante. A barra alternava varias vezes por segundo
+     * sem acompanhar fluxo nenhum.
+     *
+     * Aqui a tarefa tem identidade: pedido substituido na mesma
+     * tarefa nao reinicia valor nem texto, fracao so anda para
+     * frente, pintura sai em lote no maximo a cada 100 ms e a
+     * conclusao espera um periodo de graca. Se outro pedido da
+     * mesma tarefa chega na graca, a conclusao cancela e a barra
+     * segue como estava. So depois do silencio ela completa e
+     * limpa. Memoria e cache sao rotulo separado e nao entram
+     * neste estado, entao nao redesenham a barra.
+     */
+    static final class FluxoProgresso {
+        record Estado(boolean visivel, int valor, boolean indeterminado, String texto) {}
+
+        private String tarefa;
+        private String rotulo = "";
+        private String rotuloFinal = "";
+        private boolean indeterminado;
+        private int valor;
+        private long concluirEm = -1;
+        private long limparEm = -1;
+        private long ultimaPintura = -10_000;
+        private boolean sujo;
+        private Estado pintado = new Estado(false, 0, false, "");
+        int pinturas;
+
+        void iniciar(long agora, String novaTarefa, String novoRotulo, boolean indet) {
+            if (novaTarefa.equals(tarefa)) {
+                // mesma tarefa, pedido substituido ou novo quadro do
+                // preview continuo: cancela conclusao pendente e nao
+                // reinicia valor, modo nem texto a toa
+                concluirEm = -1;
+                limparEm = -1;
+                rotuloFinal = "";
+                if (!novoRotulo.equals(rotulo)) { rotulo = novoRotulo; sujo = true; }
+                return;
+            }
+            tarefa = novaTarefa;
+            rotulo = novoRotulo;
+            indeterminado = indet;
+            valor = 0;
+            concluirEm = -1;
+            limparEm = -1;
+            sujo = true;
+        }
+
+        void atualizar(long agora, String tarefaAlvo, double fracao, String novoRotulo) {
+            if (!tarefaAlvo.equals(tarefa)) iniciar(agora, tarefaAlvo, novoRotulo, false);
+            concluirEm = -1;
+            limparEm = -1;
+            int pct = (int) Math.round(Math.max(0.0, Math.min(1.0, fracao)) * 100);
+            if (pct > valor) { valor = pct; sujo = true; }
+            if (indeterminado) { indeterminado = false; sujo = true; }
+            if (!novoRotulo.equals(rotulo)) { rotulo = novoRotulo; sujo = true; }
+        }
+
+        void concluir(long agora, String tarefaAlvo, String rotuloFinal, long gracaMs) {
+            if (!tarefaAlvo.equals(tarefa)) return;
+            // rotulo final so entra na transicao: durante a graca
+            // o texto pintado nao alterna a cada quadro
+            this.rotuloFinal = rotuloFinal;
+            concluirEm = agora + gracaMs;
+            limparEm = concluirEm + 800;
+            sujo = true;
+        }
+
+        void falhar(long agora, String tarefaAlvo, String rotuloFinal) {
+            if (!tarefaAlvo.equals(tarefa)) return;
+            rotulo = rotuloFinal;
+            indeterminado = false;
+            concluirEm = agora;
+            limparEm = agora + 1200;
+            sujo = true;
+        }
+
+        void cancelar() {
+            tarefa = null;
+            rotulo = "";
+            indeterminado = false;
+            valor = 0;
+            concluirEm = -1;
+            limparEm = -1;
+            sujo = true;
+        }
+
+        /** Estado para pintar agora, ou null se nada mudou ou se a
+         *  taxa de pintura ainda nao liberou. Transicao final fura
+         *  a taxa para a barra nao ficar atrasada no fim. */
+        Estado tick(long agora) {
+            boolean transicao = false;
+            if (concluirEm >= 0 && agora >= concluirEm && valor < 100) {
+                valor = 100;
+                indeterminado = false;
+                if (!rotuloFinal.isEmpty()) rotulo = rotuloFinal;
+                transicao = true;
+                sujo = true;
+            }
+            if (limparEm >= 0 && agora >= limparEm && tarefa != null) {
+                tarefa = null;
+                rotulo = "";
+                valor = 0;
+                indeterminado = false;
+                concluirEm = -1;
+                limparEm = -1;
+                transicao = true;
+                sujo = true;
+            }
+            if (!sujo) return null;
+            if (!transicao && agora - ultimaPintura < 100) return null;
+            Estado novo = tarefa == null
+                ? new Estado(false, 0, false, "")
+                : new Estado(true, valor, indeterminado,
+                    indeterminado ? rotulo : valor + "% " + rotulo);
+            sujo = false;
+            if (novo.equals(pintado)) return null;
+            pintado = novo;
+            ultimaPintura = agora;
+            pinturas++;
+            return novo;
+        }
+    }
+
     private final Properties cfg = new Properties();
     private int logFont = 12;
 
@@ -116,6 +246,12 @@ public final class IshtarPreview extends JFrame {
     private final JTextArea log = new JTextArea(10, 80);
     private final JLabel status = new JLabel(" pronto");
     private final JProgressBar progressBar = new JProgressBar(0, 100);
+    private final FluxoProgresso fluxoProgresso = new FluxoProgresso();
+    private final Timer progressTimer = new Timer(100, e -> aplicarProgresso());
+    private final java.util.concurrent.atomic.AtomicReference<String> progressLinhaPendente =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicBoolean progressAgendado =
+        new java.util.concurrent.atomic.AtomicBoolean();
     private volatile Process processo;
     private volatile boolean rodando;
 
@@ -206,6 +342,8 @@ public final class IshtarPreview extends JFrame {
         log.setEditable(false);
         log.setFont(new Font(Font.MONOSPACED, Font.PLAIN, logFont));
         liveTimer.setRepeats(false);
+        progressTimer.setRepeats(true);
+        progressTimer.start();
         syncSliderLabels();
         syncTipoMode();
 
@@ -351,14 +489,36 @@ public final class IshtarPreview extends JFrame {
         return p;
     }
 
+    private static long agoraMs() { return System.currentTimeMillis(); }
+
+    private void aplicarProgresso() {
+        FluxoProgresso.Estado e = fluxoProgresso.tick(agoraMs());
+        if (e == null) return;
+        if (progressBar.isIndeterminate() != e.indeterminado()) {
+            progressBar.setIndeterminate(e.indeterminado());
+        }
+        if (progressBar.getValue() != e.valor()) progressBar.setValue(e.valor());
+        if (!e.texto().equals(progressBar.getString())) progressBar.setString(e.texto());
+    }
+
+    private void filaProgresso(String line) {
+        progressLinhaPendente.set(line);
+        if (progressAgendado.compareAndSet(false, true)) {
+            SwingUtilities.invokeLater(() -> {
+                progressAgendado.set(false);
+                String pendente = progressLinhaPendente.getAndSet(null);
+                if (pendente != null) showProgress(pendente);
+            });
+        }
+    }
+
     private void showProgress(String line) {
         String[] f = line.trim().split("\\s+", 3);
         try {
-            int pct = (int) Math.round(Double.parseDouble(f[1]) * 100);
+            double fracao = Double.parseDouble(f[1]);
             String stage = f.length > 2 ? f[2] : "";
-            progressBar.setIndeterminate(false);
-            progressBar.setValue(Math.max(0, Math.min(100, pct)));
-            progressBar.setString(pct + "% " + stage);
+            fluxoProgresso.atualizar(agoraMs(), "motor", fracao, stage);
+            aplicarProgresso();
         } catch (RuntimeException ignored) {
             // linha malformada: ignora
         }
@@ -865,6 +1025,8 @@ public final class IshtarPreview extends JFrame {
             p.destroy();
             append("processo encerrado pelo botão Parar");
         }
+        fluxoProgresso.cancelar();
+        aplicarProgresso();
     }
 
     private void startEngine(List<String> comando, String rotulo, Runnable aoTerminar) {
@@ -876,8 +1038,8 @@ public final class IshtarPreview extends JFrame {
         collect();
         saveConfig();
         setRunning(true);
-        progressBar.setIndeterminate(true);
-        progressBar.setString("iniciando...");
+        fluxoProgresso.iniciar(agoraMs(), "motor", rotulo, true);
+        aplicarProgresso();
         append("$ " + String.join(" ", comando));
         Thread t = new Thread(() -> {
             int codigo = -1;
@@ -889,10 +1051,8 @@ public final class IshtarPreview extends JFrame {
                     String linha;
                     while ((linha = r.readLine()) != null) {
                         String l = linha;
-                        SwingUtilities.invokeLater(() -> {
-                            if (l.startsWith("PROGRESS ")) showProgress(l);
-                            else append(l);
-                        });
+                        if (l.startsWith("PROGRESS ")) filaProgresso(l);
+                        else SwingUtilities.invokeLater(() -> append(l));
                     }
                 }
                 codigo = p.waitFor();
@@ -908,9 +1068,12 @@ public final class IshtarPreview extends JFrame {
             SwingUtilities.invokeLater(() -> {
                 processo = null;
                 setRunning(false);
-                progressBar.setIndeterminate(false);
-                progressBar.setValue(0);
-                progressBar.setString("");
+                // graca maior que o timer de animacao: quadro
+                // seguinte cancela a conclusao sem piscar
+                if (cod == 0) fluxoProgresso.concluir(agoraMs(), "motor",
+                    rotulo + " pronto", animar.isSelected() ? 1100 : 0);
+                else fluxoProgresso.falhar(agoraMs(), "motor", rotulo + " falhou");
+                aplicarProgresso();
                 append(rotulo + " terminou com código " + cod);
                 if (cod == 0 && aoTerminar != null) aoTerminar.run();
             });

@@ -663,6 +663,20 @@ declarado para a Haruna e os amigos calibrarem, e o estado da
 astronomia mora no nucleo como o tempo atmosferico, entao
 gerar e serial pelo mecanismo.
 
+## Barra de progresso sem piscar 0.11.1
+
+Mesma correcao do EET, relatada por Mateus em 2026-12-29: a
+interface da Ishtar tinha o mesmo padrao, cada geracao ligando
+a barra indeterminada e o fim zerando valor e texto, com o
+timer de animacao de 900 ms religando em seguida. Entrou a
+mesma maquina de estados FluxoProgresso: tarefa com identidade,
+fracao monotonica, pintura em lote a cada 100 ms, linhas de
+progresso coalescidas e conclusao com graca de 1100 ms quando
+a animacao esta ligada, maior que o periodo do timer, para o
+quadro seguinte cancelar a conclusao sem piscar. Interface
+compilada com JDK 21 nesta VM; janela nao aberta aqui, sem
+display.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.
