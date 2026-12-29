@@ -57,10 +57,16 @@ fi
 # gfortran com OpenMP de verdade: compila e roda um programa minimo.
 gfortran_ok() {
     [ -n "$1" ] && [ -x "$1" ] || return 1
+    # carimbo: mesmo binario ja testado nao recompila o teste
+    carimbo="${XDG_CACHE_HOME:-$HOME/.cache}/enuma-elish/gfortran-ok"
+    if [ -f "$carimbo" ] && [ "$(cat "$carimbo" 2>/dev/null)" = "$1" ]; then
+        return 0
+    fi
     tmp=$(mktemp -d)
     printf 'program t\n  use omp_lib\n  print *, omp_get_max_threads()\nend program t\n' > "$tmp/t.f90"
     if "$1" -fopenmp "$tmp/t.f90" -o "$tmp/t" >/dev/null 2>&1 && "$tmp/t" >/dev/null 2>&1; then
         rm -rf "$tmp"
+        mkdir -p "$(dirname "$carimbo")" && printf '%s' "$1" > "$carimbo"
         return 0
     fi
     rm -rf "$tmp"
@@ -133,7 +139,13 @@ case "$GFORTRAN_BIN" in
 esac
 
 echo "compilando a Ishtar em release com $GFORTRAN_BIN"
-GFORTRAN="$GFORTRAN_BIN" cargo build --release
+# janela abre sem pagar build a cada vez: so compila se o binario
+# faltar ou alguma fonte for mais nova que ele
+if [ ! -x target/release/ishtar ] || [ -n "$(find src Cargo.toml Cargo.lock -newer target/release/ishtar -print -quit 2>/dev/null)" ]; then
+    GFORTRAN="$GFORTRAN_BIN" cargo build --release
+else
+    echo "binario atual, pulando cargo build"
+fi
 
 if [ "$MODO" = "smoke" ]; then
     exec ./target/release/ishtar smoke
@@ -141,5 +153,7 @@ fi
 
 ./target/release/ishtar amostras amostras
 mkdir -p java/out
-"$JAVAC_BIN" -d java/out java/IshtarPreview.java
+if [ ! -f java/out/IshtarPreview.class ] || [ java/IshtarPreview.java -nt java/out/IshtarPreview.class ]; then
+    "$JAVAC_BIN" -d java/out java/IshtarPreview.java
+fi
 exec "$JAVA_BIN" -cp java/out IshtarPreview "$RAIZ/target/release/ishtar" amostras
