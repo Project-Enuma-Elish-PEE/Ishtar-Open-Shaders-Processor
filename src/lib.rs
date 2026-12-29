@@ -808,6 +808,90 @@ pub fn fluxo_agua(
     Ok(FluxoAgua { vx, vy, profundidade_final, tempo_simulado, cfl_max })
 }
 
+
+extern "C" {
+    fn ishtar_detectar_quedas(
+        n: c_int,
+        mundo_m: f64,
+        nivel: *const c_void,
+        profundidade: *const c_void,
+        vx: *const c_void,
+        vy: *const c_void,
+        saida: *mut c_void,
+        max_saida: c_int,
+        conta: *mut c_int,
+    ) -> c_int;
+}
+
+/// Queda dagua detectada no Fortran: borda onde o nivel da Ishtar
+/// cai bruscamente ao longo do fluxo dela. Posicao em metros no
+/// mundo, topo e fundo em metros, direcao unitaria da vazao,
+/// vazao aproximada Q = max(u.d, 0,15) h celula em m3/s.
+#[derive(Clone, Copy, Debug)]
+pub struct Queda {
+    pub x: f32,
+    pub z: f32,
+    pub topo: f32,
+    pub fundo: f32,
+    pub dir_x: f32,
+    pub dir_z: f32,
+    pub vazao: f32,
+    pub largura: f32,
+    pub velocidade: f32,
+    pub altura: f32,
+}
+
+/// Detecta quedas na superficie e no fluxo da Ishtar, ordenadas da
+/// maior vazao para a menor, com teto de saida declarado por quem
+/// chama. Corredeira suave abaixo do limiar continua superficie
+/// animada, sem lamina nem goticula.
+pub fn detectar_quedas(
+    campos: &CamposEnki,
+    superficie: &SuperficieAgua,
+    fluxo: &FluxoAgua,
+    max_saida: usize,
+) -> Result<Vec<Queda>, String> {
+    let nn = conferir_campos(campos)?;
+    if superficie.nivel.len() != nn
+        || superficie.profundidade.len() != nn
+        || fluxo.vx.len() != nn
+        || fluxo.vy.len() != nn
+    {
+        return Err("superficie ou fluxo com tamanho diferente dos campos".to_string());
+    }
+    let mut bruto = vec![0f32; max_saida * 10];
+    let mut conta = 0 as c_int;
+    let status = unsafe {
+        ishtar_detectar_quedas(
+            campos.n as c_int,
+            campos.mundo_m,
+            superficie.nivel.as_ptr() as *const c_void,
+            superficie.profundidade.as_ptr() as *const c_void,
+            fluxo.vx.as_ptr() as *const c_void,
+            fluxo.vy.as_ptr() as *const c_void,
+            bruto.as_mut_ptr() as *mut c_void,
+            max_saida as c_int,
+            &mut conta,
+        )
+    };
+    if status != 0 {
+        return Err(format!("nucleo Fortran retornou status {status} nas quedas"));
+    }
+    let total = (conta.max(0) as usize).min(max_saida);
+    let mut quedas: Vec<Queda> = (0..total)
+        .map(|k| {
+            let b = &bruto[k * 10..k * 10 + 10];
+            Queda {
+                x: b[0], z: b[1], topo: b[2], fundo: b[3],
+                dir_x: b[4], dir_z: b[5], vazao: b[6], largura: b[7],
+                velocidade: b[8], altura: b[9],
+            }
+        })
+        .collect();
+    quedas.sort_by(|a, b| b.vazao.total_cmp(&a.vazao));
+    Ok(quedas)
+}
+
 /// Mapa de normais da agua da Ishtar, RGBA8 com normal codificada em
 /// RGB, do gradiente analitico das ondas com dispersao. E a normal
 /// que a superficie 3D do EET usa, junto da textura de cor da agua.

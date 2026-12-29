@@ -319,6 +319,18 @@ integracao de ceu existente, que ja soma espalhamento com
 transmitancia de atmosfera e nuvem; V do terreno no ceu e
 adaptacao declarada pendente.
 
+Queda dagua: borda onde o nivel da Ishtar cai mais que
+max(2 m, 0,25 celula) para vizinho molhado mais baixo, com fluxo
+nao contrario a direcao da queda e montante ate 12 m de
+profundidade. Vazao aproximada da celula
+Q = max(u.d, 0,15) min(h, 3) celula, piso de velocidade e teto de
+profundidade efetiva declarados para lago profundo nao virar
+vazao absurda. Goticula: p = p0 + v0 t - (g/2) t^2 na vertical,
+g 9,81, impacto na raiz positiva de y0 + vy t - g t^2/2 = y_chao,
+morte no impacto. Nascimento proporcional a vazao, respingo no pe
+e LOD sao apresentacao do EET, com teto de instancias declarado.
+Validacao com degrau de 10 m: 32 bordas, t de impacto 1,428 s.
+
 Perguntas para o auditor especialista e para a Haruna: nivel de
 precisao exigido e o que sera avaliado, DAF e raio de copa por
 especie, mapa de Manning por leito real, fonte de entrada do rio

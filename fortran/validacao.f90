@@ -709,6 +709,44 @@ program validacao
   call checar("criterios caustica bloqueio nuvem", erro, 1.0e-6_dp)
 
 
+
+  ! 28. Queda dagua e goticula: degrau de nivel de 10 m com fluxo
+  ! para leste detecta a borda, vazao positiva, e a balistica bate
+  ! no chao no tempo analitico.
+  block
+    integer, parameter :: N = 32
+    real(c_float), target :: fniv(N * N), fprof(N * N)
+    real(c_float), target :: fvx(N * N), fvy(N * N), fout(10 * 64)
+    integer(c_int), target :: conta
+    integer(c_int) :: st
+    real(dp) :: pos(3), t_imp
+    fniv = 10.0_c_float; fprof = 1.0_c_float
+    fvx = 1.0_c_float; fvy = 0.0_c_float
+    do j = 0, N - 1
+      do i = 0, 15
+        fniv(j * N + i + 1) = 20.0_c_float
+      end do
+    end do
+    call detectar_quedas(int(N, c_int), real(N - 1, c_double), &
+      c_loc(fniv), c_loc(fprof), c_loc(fvx), c_loc(fvy), &
+      c_loc(fout), 64_c_int, c_loc(conta), st)
+    t_imp = goticula_impacto(20.0_dp, 0.0_dp, 10.0_dp)
+    call goticula_posicao([0.0_dp, 20.0_dp, 0.0_dp], &
+      [2.0_dp, 0.0_dp, 0.0_dp], t_imp, pos)
+    write(*,'(a,i0,a,f8.3,a,f8.3,a,f8.3)') "  quedas degrau conta ", &
+      conta, " vazao ", real(fout(7), dp), " t_impacto ", t_imp, &
+      " y_impacto ", pos(2)
+    erro = 0.0_dp
+    if (st /= 0_c_int) erro = erro + 1.0_dp
+    if (conta /= N) erro = erro + 1.0_dp
+    if (abs(real(fout(10), dp) - 10.0_dp) > 1.0e-6_dp) erro = erro + 1.0_dp
+    if (fout(7) <= 0.0_c_float) erro = erro + 1.0_dp
+    erro = erro + abs(pos(2) - 10.0_dp)
+    erro = erro + abs(t_imp - sqrt(2.0_dp * 10.0_dp / 9.81_dp))
+    erro = erro + abs(pos(1) - 2.0_dp * t_imp)
+  end block
+  call checar("queda detectada e goticula balistica", erro, 1.0e-9_dp)
+
   if (falhas == 0) then
     write(*,'(a)') "validacao: tudo passou"
   else

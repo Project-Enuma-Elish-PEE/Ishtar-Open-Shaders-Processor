@@ -375,6 +375,20 @@ validada nao mudam; o exagero entra depois do mapeamento de cor.
 Amostras antes e depois no EET, `amostras/ceu-17h-antes.png` e
 `amostras/ceu-17h-depois.png`.
 
+## Vazao visivel e quedas 0.6.0
+
+Correcao de Mateus: movimento e vazao visivel, dinamicidade, agua
+se movendo e goticulas em quedas dagua. O nucleo detecta a borda
+de queda no Fortran, nivel caindo mais que max(2 m, 0,25 celula)
+ao longo do fluxo para agua mais baixa, montante ate 12 m, vazao
+Q = max(u.d, 0,15) min(h, 3 m) celula em m3/s. Goticula balistica
+p = p0 + v0 t + (0, -g/2, 0) t^2 com g 9,81 e tempo de impacto
+analitico ficam como referencia validada; quem apresenta avalia a
+mesma equacao por instancia na GPU. Validacao: degrau de 10 m
+detectado nas 32 celulas da borda, impacto em 1,428 s e y final
+exato, erro 2,0e-15. Quem mostra e o EET, lamina, goticulas e
+espuma no pe, com teto e LOD declarados la.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.

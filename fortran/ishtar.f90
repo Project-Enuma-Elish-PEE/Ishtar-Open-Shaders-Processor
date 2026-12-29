@@ -35,6 +35,7 @@ module ishtar_nucleo
   public :: gerar, gerar_campos, superficie_agua, gerar_normal_agua
   public :: sol_posicao, sol_posicao_dia, velocidade_manning
   public :: sombra_solar, fluxo_agua
+  public :: detectar_quedas, goticula_posicao, goticula_impacto
   public :: fresnel_agua, refracao_snell, beer_lambert
   public :: passo_raio_crepuscular
   public :: raio_plano, raio_caixa, raio_cilindro, raio_esfera
@@ -1802,6 +1803,103 @@ contains
     deallocate(h, hu, hw, fundo, du)
   end subroutine fluxo_agua
 
+
+  ! Quedas dagua da Ishtar: borda onde o nivel dela cai bruscamente
+  ! ao longo do fluxo dela, para agua mais baixa a jusante. Vazao
+  ! aproximada da celula Q = max(u.d, 0,15) h celula, em m3/s, com
+  ! largura de uma celula, profundidade efetiva teto 3 m.
+  ! Limiar de queda max(2 m, 0,25 celula) e montante ate 12 m:
+  ! corredeira suave continua superficie animada, degrau vira lamina
+  ! e goticulas em quem apresenta. Saida por queda, 10 f32: x, z,
+  ! topo, fundo, dirx, dirz, vazao, largura, velocidade, altura.
+  subroutine detectar_quedas(n, mundo_m, nivel, profundidade, vx, vy, &
+                             saida, max_saida, conta, status)
+    integer(c_int), intent(in) :: n, max_saida
+    real(c_double), intent(in) :: mundo_m
+    type(c_ptr), intent(in) :: nivel, profundidade, vx, vy, saida, conta
+    integer(c_int), intent(out) :: status
+    real(c_float), pointer :: fniv(:), fprof(:), fvx(:), fvy(:), fout(:)
+    integer(c_int), pointer :: fconta
+    integer :: i, j, k, nn, d, ni, nj, nk, melhor_d
+    integer, parameter :: DI(4) = [1, -1, 0, 0], DJ(4) = [0, 0, 1, -1]
+    real(dp) :: celula, limiar, queda, melhor, vel_dir, vazao
+    status = 0_c_int
+    if (n <= 1 .or. max_saida < 0) then
+      status = 1_c_int; return
+    end if
+    nn = n * n
+    call c_f_pointer(nivel, fniv, [int(nn, c_int64_t)])
+    call c_f_pointer(profundidade, fprof, [int(nn, c_int64_t)])
+    call c_f_pointer(vx, fvx, [int(nn, c_int64_t)])
+    call c_f_pointer(vy, fvy, [int(nn, c_int64_t)])
+    call c_f_pointer(conta, fconta)
+    if (max_saida > 0) call c_f_pointer(saida, fout, &
+      [int(10 * max_saida, c_int64_t)])
+    fconta = 0_c_int
+    celula = mundo_m / real(n - 1, dp)
+    limiar = max(2.0_dp, 0.25_dp * celula)
+    do j = 0, n - 1
+      do i = 0, n - 1
+        k = j * n + i + 1
+        if (fprof(k) <= 0.08_c_float .or. fprof(k) > 12.0_c_float) cycle
+        melhor = 0.0_dp; melhor_d = 0
+        do d = 1, 4
+          ni = i + DI(d); nj = j + DJ(d)
+          if (ni < 0 .or. ni >= n .or. nj < 0 .or. nj >= n) cycle
+          nk = nj * n + ni + 1
+          if (fprof(nk) <= 0.02_c_float) cycle
+          queda = real(fniv(k) - fniv(nk), dp)
+          vel_dir = real(fvx(k), dp) * DI(d) + real(fvy(k), dp) * DJ(d)
+          if (queda > limiar .and. queda > melhor .and. &
+              vel_dir > -0.2_dp) then
+            melhor = queda; melhor_d = d
+          end if
+        end do
+        if (melhor_d == 0) cycle
+        d = melhor_d
+        ni = i + DI(d); nj = j + DJ(d); nk = nj * n + ni + 1
+        vel_dir = real(fvx(k), dp) * DI(d) + real(fvy(k), dp) * DJ(d)
+        vazao = max(vel_dir, 0.15_dp) * min(real(fprof(k), dp), 3.0_dp) * celula
+        fconta = fconta + 1_c_int
+        if (fconta <= max_saida) then
+          fout((fconta - 1) * 10 + 1) = real((i + 0.5_dp * DI(d)) * celula, c_float)
+          fout((fconta - 1) * 10 + 2) = real((j + 0.5_dp * DJ(d)) * celula, c_float)
+          fout((fconta - 1) * 10 + 3) = fniv(k)
+          fout((fconta - 1) * 10 + 4) = fniv(nk)
+          fout((fconta - 1) * 10 + 5) = real(DI(d), c_float)
+          fout((fconta - 1) * 10 + 6) = real(DJ(d), c_float)
+          fout((fconta - 1) * 10 + 7) = real(vazao, c_float)
+          fout((fconta - 1) * 10 + 8) = real(celula, c_float)
+          fout((fconta - 1) * 10 + 9) = real(max(vel_dir, 0.15_dp), c_float)
+          fout((fconta - 1) * 10 + 10) = real(melhor, c_float)
+        end if
+      end do
+    end do
+  end subroutine detectar_quedas
+
+  ! Goticula balistica: p = p0 + v0 t + (0, -g/2, 0) t^2, g = 9,81.
+  ! Quem apresenta avalia a mesma equacao no shader por instancia,
+  ! sem passo de CPU por quadro; aqui fica a referencia validada.
+  pure subroutine goticula_posicao(p0, v0, idade, pos)
+    real(dp), intent(in) :: p0(3), v0(3), idade
+    real(dp), intent(out) :: pos(3)
+    pos = p0 + v0 * idade
+    pos(2) = pos(2) - 0.5_dp * 9.81_dp * idade * idade
+  end subroutine goticula_posicao
+
+  ! Tempo ate a goticula atingir y_chao, raiz positiva de
+  ! y0 + vy t - g t^2/2 = y_chao. Sem queda, devolve zero.
+  pure function goticula_impacto(y0, vy, y_chao) result(t)
+    real(dp), intent(in) :: y0, vy, y_chao
+    real(dp) :: t, disc
+    disc = vy * vy + 2.0_dp * 9.81_dp * (y0 - y_chao)
+    if (disc <= 0.0_dp .or. y0 <= y_chao) then
+      t = 0.0_dp
+    else
+      t = (vy + sqrt(disc)) / 9.81_dp
+    end if
+  end function goticula_impacto
+
   ! Interface em x entre (i,j) e (i+1,j): reconstrucao hidrostatica
   ! com b* = max(bL,bR), Rusanov e correcao g(h^2-h*^2)/2 de cada
   ! lado. Acumula em du com sinais da atualizacao explicita. O
@@ -2411,3 +2509,16 @@ function ishtar_sol_posicao_dia(hora, lat_graus, dia, longitude, &
   fe = real(e, c_double); fa = real(a, c_double)
   status = 0_c_int
 end function ishtar_sol_posicao_dia
+
+function ishtar_detectar_quedas(n, mundo_m, nivel, profundidade, vx, vy, &
+                                saida, max_saida, conta) &
+    bind(C, name="ishtar_detectar_quedas") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr
+  use ishtar_nucleo, only: detectar_quedas
+  integer(c_int), value :: n, max_saida
+  real(c_double), value :: mundo_m
+  type(c_ptr), value :: nivel, profundidade, vx, vy, saida, conta
+  integer(c_int) :: status
+  call detectar_quedas(n, mundo_m, nivel, profundidade, vx, vy, &
+                       saida, max_saida, conta, status)
+end function ishtar_detectar_quedas
