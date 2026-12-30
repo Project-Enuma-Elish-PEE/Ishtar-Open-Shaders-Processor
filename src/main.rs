@@ -4,6 +4,7 @@ use ishtar::{
     superficie_agua, versao_nucleo, Astronomia, CamposEnki, GeneroNuvem,
     definir_nucleos, definir_tempo_atm, gerar_material, nucleos_atual,
     MarcaArvore, Material, Mecanismo, Pedido, TempoAtmosferico, Tipo,
+    detalhe_mundo, chave_tile, AguaDuasEscalas,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -242,6 +243,13 @@ fn comando_smoke() -> i32 {
     };
 
     checar("versao do nucleo Fortran e 3", versao_nucleo() == 3);
+    checar("detalhe mundo deterministico e tile alinhado",
+        detalhe_mundo(7, 100.0, 200.0, 4.0) == detalhe_mundo(7, 101.0, 203.0, 4.0)
+        && detalhe_mundo(7, 100.0, 200.0, 4.0) != detalhe_mundo(7, 500.0, 200.0, 4.0)
+        && chave_tile(600.0, 10.0, 512.0) == (1, 0));
+    checar("agua duas escalas desliga efeito longe",
+        AguaDuasEscalas::por_distancia(2.0, 100.0).particula_poco
+        && !AguaDuasEscalas::por_distancia(2.0, 900.0).lamina_labio);
 
     for tipo in [Tipo::Ceu, Tipo::Agua, Tipo::Iluminacao, Tipo::Classificacao] {
         let pedido = Pedido::novo(tipo, 42, 128, 128);

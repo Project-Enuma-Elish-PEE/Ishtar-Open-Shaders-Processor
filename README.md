@@ -739,3 +739,5 @@ da Haruna. Os outros oito materiais seguem opacos.
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.
+
+Detalhe por hash da posicao no mundo, tile alinhado a grade e agua em duas escalas reimplementam ideias do Ravine (MIT) e do Space3d (Apache-2.0), sem codigo deles.

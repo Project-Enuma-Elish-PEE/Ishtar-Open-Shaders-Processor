@@ -1689,6 +1689,45 @@ pub fn gerar_material(
     })
 }
 
+/// Detalhe de material por hash da posicao no mundo, em
+/// metros: detalhe e fundo perguntam a mesma funcao na
+/// mesma posicao e quebram igual dos dois lados da borda
+/// da regiao, sem segunda copia de ruido por malha.
+/// Deterministico por semente, sempre em 0..1.
+pub fn detalhe_mundo(semente: i64, x_m: f32, z_m: f32, escala_m: f32) -> f32 {
+    let escala = if escala_m > 0.0 { escala_m } else { 1.0 };
+    let ix = (x_m / escala).floor() as i64;
+    let iz = (z_m / escala).floor() as i64;
+    let mut h = (semente as u64) ^ (ix as u64).wrapping_mul(0x9e37_79b1) ^ (iz as u64).wrapping_mul(0x85eb_ca77);
+    h ^= h >> 29; h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9); h ^= h >> 32;
+    (h & 0xffff) as f32 / 65535.0
+}
+
+/// Chave de tile de textura por chunk: regerar so o tile
+/// tocado, cache por tile com teto no mecanismo. Tile e
+/// quadrado de `lado_m` metros alinhado a grade do mundo,
+/// entao detalhe e fundo pedem o mesmo tile na borda.
+pub fn chave_tile(x_m: f32, z_m: f32, lado_m: f32) -> (i64, i64) {
+    let lado = if lado_m > 0.0 { lado_m } else { 512.0 };
+    ((x_m / lado).floor() as i64, (z_m / lado).floor() as i64)
+}
+
+/// Agua em duas escalas, separacao declarada: campo
+/// cientifico do Fortran manda em nivel, fluxo e onda;
+/// efeito local de queda, lamina no labio e particula no
+/// poco, e apresentacao ancorada na vazao ja calculada,
+/// desligavel por distancia sem tocar rio nem lago.
+pub struct AguaDuasEscalas {
+    pub vazao_m3_s: f64,
+    pub lamina_labio: bool,
+    pub particula_poco: bool,
+}
+impl AguaDuasEscalas {
+    pub fn por_distancia(vazao_m3_s: f64, distancia_m: f32) -> Self {
+        Self { vazao_m3_s, lamina_labio: distancia_m < 800.0, particula_poco: distancia_m < 400.0 }
+    }
+}
+
 /// Limite de nucleos do OpenMP no nucleo Fortran: vale para os
 /// lacos paralelos de geracao, ceu, sombra, fluxo e material.
 /// Devolve o aplicado. GPU e processo externo nao sao limitados
