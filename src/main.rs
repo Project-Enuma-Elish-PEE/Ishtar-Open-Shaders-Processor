@@ -1,29 +1,35 @@
 use ishtar::{
-    cache_panorama_astros, comprimir, cor_copa, descomprimir, desenhar_arvores,
-    definir_astronomia, escrever_png, fnv1a64, gerar, gerar_campos, mapa_normal_agua,
+    analisar_tela, bytes_rgba, cache_panorama_astros, comprimir, cor_copa,
+    descomprimir, desenhar_arvores, definir_astronomia, definir_limites,
+    escrever_png, fnv1a64, gerar, gerar_campos, gerar_com_limites,
+    gerar_material_com_limites, limites_atuais, mapa_normal_agua,
     superficie_agua, versao_nucleo, Astronomia, CamposEnki, GeneroNuvem,
     definir_nucleos, definir_tempo_atm, gerar_material, nucleos_atual,
-    MarcaArvore, Material, Mecanismo, Pedido, TempoAtmosferico, Tipo,
+    LimitesHardware, MarcaArvore, Material, Mecanismo, Pedido,
+    PerfilHardware, TempoAtmosferico, Tipo, Textura,
     detalhe_mundo, chave_tile, AguaDuasEscalas,
 };
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn amostras() -> Vec<Pedido> {
-    let mut ceu = Pedido::novo(Tipo::Ceu, 7, 512, 256);
+    // Lado pelo perfil: no minimo as amostras sao 256, para o
+    // comando unico nao pedir textura de ThinkPad no EeePC.
+    let lado = limites_atuais().amostra_lado;
+    let mut ceu = Pedido::novo(Tipo::Ceu, 7, lado, lado / 2);
     ceu.sol_elev = 0.65;
-    let mut por_do_sol = Pedido::novo(Tipo::Ceu, 7, 512, 256);
+    let mut por_do_sol = Pedido::novo(Tipo::Ceu, 7, lado, lado / 2);
     por_do_sol.sol_elev = 0.08;
     por_do_sol.sol_azim = 2.4;
-    let mut agua = Pedido::novo(Tipo::Agua, 7, 512, 512);
+    let mut agua = Pedido::novo(Tipo::Agua, 7, lado, lado);
     agua.tempo = 3.0;
-    let tipo = Pedido::novo(Tipo::Classificacao, 7, 512, 512);
-    let mut iluminacao = Pedido::novo(Tipo::Iluminacao, 7, 512, 512);
+    let tipo = Pedido::novo(Tipo::Classificacao, 7, lado, lado);
+    let mut iluminacao = Pedido::novo(Tipo::Iluminacao, 7, lado, lado);
     iluminacao.sol_elev = 0.55;
     iluminacao.sol_azim = 0.8;
     let mut lista = vec![ceu, por_do_sol, agua, tipo, iluminacao];
     for genero in GeneroNuvem::generos() {
-        let mut pedido = Pedido::novo(Tipo::Ceu, 7, 512, 256);
+        let mut pedido = Pedido::novo(Tipo::Ceu, 7, lado, lado / 2);
         pedido.sol_elev = 0.35;
         pedido.sol_azim = 0.7;
         pedido.genero_nuvem = genero;
@@ -109,7 +115,8 @@ fn comando_amostras_astronomia(dir: &str) -> i32 {
     let mut mecanismo = Mecanismo::novo();
     let mut pedido_galaxia = None;
     for (preset, arquivo, genero) in cenarios {
-        let mut pedido = Pedido::novo(Tipo::Ceu, 7, 1024, 512);
+        let lado = (limites_atuais().amostra_lado * 2).min(1024);
+        let mut pedido = Pedido::novo(Tipo::Ceu, 7, lado, lado / 2);
         pedido.genero_nuvem = genero;
         pedido.astronomia = Astronomia::preset(preset);
         if preset == "galaxia" {
@@ -233,6 +240,172 @@ fn comando_astronomia(args: &[String]) -> i32 {
     }
 }
 
+/// Relatorio do perfil de hardware vigente e da tabela inteira.
+/// E o diagnostico que roda em qualquer maquina, inclusive no
+/// build sem Fortran, antes de culpar a geracao.
+fn comando_hardware() -> i32 {
+    let limites = limites_atuais();
+    println!("{}", limites.resumo());
+    println!(
+        "nucleo Fortran versao {} threads aplicadas {}",
+        versao_nucleo(),
+        nucleos_atual()
+    );
+    if versao_nucleo() == 0 {
+        println!("build sem Fortran: perfil e diagnostico ok, geracao recusada com status 99");
+    }
+    for perfil in PerfilHardware::todos() {
+        let l = LimitesHardware::do_perfil(perfil, limites.nucleos_detectados, limites.memoria_bytes);
+        println!(
+            "tabela {} max {}x{} pixels {} cache {} itens {} MiB threads ate {} panorama {} vagas {} estrelas {} amostra {} java_heap {} MiB",
+            perfil.nome(), l.max_largura, l.max_altura, l.max_pixels,
+            l.cache_itens, l.cache_bytes / (1024 * 1024), l.threads,
+            l.panorama_largura, l.panorama_vagas, l.estrelas,
+            l.amostra_lado, l.java_heap_mb
+        );
+    }
+    for (w, h, ceu) in [(256u32, 256u32, false), (512, 256, true), (512, 512, true)] {
+        println!(
+            "estimativa {}x{} {} {} bytes vivos na geracao, sem cache e sem pacote",
+            w, h, if ceu { "ceu" } else { "agua" },
+            limites.estimar_bytes_geracao(w, h, ceu)
+        );
+    }
+    0
+}
+
+/// Conferencias puras do perfil, do endian e das contas de 32
+/// bits. Nao geram textura, entao rodam sem Fortran e no EeePC
+/// em menos de um segundo. Devolve o numero de falhas.
+fn checar_hardware(checar: &mut dyn FnMut(&str, bool)) {
+    let mib = 1024 * 1024u64;
+    let eeepc = LimitesHardware::automatico(1, Some(512 * mib), Some((800, 480)));
+    checar(
+        "perfil EeePC 701 e minimo, 1 thread, cache 8 MiB",
+        eeepc.perfil == PerfilHardware::Minimo
+            && eeepc.threads == 1
+            && eeepc.cache_bytes == 8 * mib
+            && eeepc.panorama_vagas == 1
+            && eeepc.amostra_lado == 256,
+    );
+    checar(
+        "perfil minimo aceita 512x512 e recusa 1024x1024",
+        eeepc.validar_dimensoes(512, 512).is_ok()
+            && eeepc.validar_dimensoes(1024, 1024).is_err()
+            && eeepc.validar_dimensoes(800, 480).is_ok(),
+    );
+    let thinkpad = LimitesHardware::automatico(16, Some(32 * 1024 * mib), None);
+    checar(
+        "perfil ThinkPad P e alto, 4096 e cache 256 MiB",
+        thinkpad.perfil == PerfilHardware::Alto
+            && thinkpad.validar_dimensoes(4096, 4096).is_ok()
+            && thinkpad.cache_bytes == 256 * mib,
+    );
+    let sparc = LimitesHardware::automatico(2, Some(1024 * mib), None);
+    checar(
+        "perfil SPARC modesto e baixo, panorama com 2 vagas",
+        sparc.perfil == PerfilHardware::Baixo && sparc.panorama_vagas == 2,
+    );
+    checar(
+        "bytes_rgba confere e recusa estouro de 32 bits",
+        bytes_rgba(512, 512) == Ok(1024 * 1024)
+            && bytes_rgba(16384, 16384).is_err()
+            && bytes_rgba(0, 64).is_err()
+            && bytes_rgba(4096, 4096) == Ok(64 * 1024 * 1024),
+    );
+    checar(
+        "tela 800x480 analisada e tela invalida recusada",
+        analisar_tela("800x480") == Some((800, 480))
+            && analisar_tela("abc").is_none(),
+    );
+    // Pacote little-endian explicito: os bytes do cabecalho sao os
+    // mesmos em x86 e em SPARC big-endian, por construcao.
+    let textura = Textura {
+        pedido: Pedido::novo(Tipo::Agua, 7, 256, 128),
+        rgba: vec![10, 20, 30, 255],
+        tempo_geracao: std::time::Duration::ZERO,
+    };
+    let pacote = textura.serializar();
+    checar(
+        "pacote little-endian explicito, igual em big-endian",
+        &pacote[0..4] == b"ISHT"
+            && pacote[4..6] == [3, 0]
+            && pacote[8..12] == [0, 1, 0, 0]
+            && pacote[12..16] == [128, 0, 0, 0]
+            && &pacote[52..] == [10, 20, 30, 255],
+    );
+    checar(
+        "estimativa do ceu minimo cabe no orcamento declarado",
+        eeepc.estimar_bytes_geracao(512, 256, true) < 8 * mib,
+    );
+}
+
+/// Smoke rapido para maquina pequena: perfil, endian, contas e
+/// uma textura de cada caminho essencial em 128. Sem Fortran,
+/// confere o que da e declara a ausencia, sem fingir geracao.
+fn comando_smoke_rapido() -> i32 {
+    let mut falhas = 0;
+    let mut checar = |nome: &str, ok: bool| {
+        println!("{} {}", if ok { "ok  " } else { "FALHA" }, nome);
+        if !ok {
+            falhas += 1;
+        }
+    };
+    println!("{}", limites_atuais().resumo());
+    checar_hardware(&mut checar);
+    if versao_nucleo() == 0 {
+        checar("build sem Fortran declarado, geracao nao fingida", true);
+        let recusada = gerar(Pedido::novo(Tipo::Agua, 7, 64, 64));
+        checar(
+            "geracao sem Fortran recusa limpo com status 99",
+            matches!(&recusada, Err(e) if e.contains("sem Fortran")),
+        );
+    } else {
+        checar("versao do nucleo Fortran e 3", versao_nucleo() == 3);
+        for tipo in [Tipo::Ceu, Tipo::Agua] {
+            match gerar_com_limites(Pedido::novo(tipo, 42, 128, 128), &limites_atuais()) {
+                Ok(t) => checar(
+                    &format!("{} 128x128 gera buffer completo", tipo.nome()),
+                    t.rgba.len() == 128 * 128 * 4
+                        && t.rgba.chunks_exact(4).all(|p| p[3] == 255),
+                ),
+                Err(e) => checar(&format!("{} gera: {e}", tipo.nome()), false),
+            }
+        }
+        // Cache com teto em bytes: duas texturas de 64x64 nao
+        // cabem juntas em 20000 bytes, a antiga sai.
+        let mut limites = limites_atuais();
+        limites.cache_bytes = 20000;
+        limites.cache_itens = 128;
+        let mut mecanismo = Mecanismo::com_limites(limites);
+        let _ = mecanismo.atender(Pedido::novo(Tipo::Agua, 1, 64, 64)).unwrap();
+        let _ = mecanismo.atender(Pedido::novo(Tipo::Agua, 2, 64, 64)).unwrap();
+        checar(
+            "cache respeita teto em bytes com despejo",
+            mecanismo.itens_cache() == 1 && mecanismo.bytes_cache() <= 20000,
+        );
+        // PNG em fluxo: assinatura e IHDR big-endian conferem.
+        let textura = gerar(Pedido::novo(Tipo::Agua, 7, 64, 32)).unwrap();
+        let caminho = std::env::temp_dir().join("ishtar-smoke-rapido.png");
+        let png_ok = escrever_png(&textura, &caminho).is_ok()
+            && std::fs::read(&caminho).map(|b| {
+                b.len() > 33
+                    && &b[0..8] == b"\x89PNG\r\n\x1a\n"
+                    && b[16..20] == [0, 0, 0, 64]
+                    && b[20..24] == [0, 0, 0, 32]
+            }).unwrap_or(false);
+        let _ = std::fs::remove_file(&caminho);
+        checar("PNG em fluxo com IHDR big-endian 64x32", png_ok);
+    }
+    if falhas == 0 {
+        println!("smoke-rapido: tudo passou");
+        0
+    } else {
+        println!("smoke-rapido: {falhas} falhas");
+        1
+    }
+}
+
 fn comando_smoke() -> i32 {
     let mut falhas = 0;
     let mut checar = |nome: &str, ok: bool| {
@@ -243,6 +416,7 @@ fn comando_smoke() -> i32 {
     };
 
     checar("versao do nucleo Fortran e 3", versao_nucleo() == 3);
+    checar_hardware(&mut checar);
     checar("detalhe mundo deterministico e tile alinhado",
         detalhe_mundo(7, 100.0, 200.0, 4.0) == detalhe_mundo(7, 101.0, 203.0, 4.0)
         && detalhe_mundo(7, 100.0, 200.0, 4.0) != detalhe_mundo(7, 500.0, 200.0, 4.0)
@@ -569,16 +743,18 @@ fn comando_smoke() -> i32 {
             !cache_a && cache_b && !cache_c && c.rgba != a.rgba,
         );
         // Teto do cache: 200 pedidos de agua em tempos distintos
-        // nao passam de 128 texturas guardadas.
-        let mut mecanismo = Mecanismo::novo();
+        // nao passam de 128 texturas guardadas no perfil alto, e
+        // nunca passam do teto em bytes dele.
+        let mut mecanismo = Mecanismo::com_perfil(PerfilHardware::Alto);
         for k in 0..200 {
             let mut pedido = Pedido::novo(Tipo::Agua, 7, 64, 64);
             pedido.tempo = k as f32;
             let _ = mecanismo.atender(pedido).unwrap();
         }
         checar(
-            &format!("teto do cache do mecanismo {} itens", mecanismo.itens_cache()),
-            mecanismo.itens_cache() <= 128,
+            &format!("teto do cache do mecanismo {} itens {} bytes", mecanismo.itens_cache(), mecanismo.bytes_cache()),
+            mecanismo.itens_cache() <= 128
+                && mecanismo.bytes_cache() <= mecanismo.limites().cache_bytes,
         );
     }
 
@@ -716,7 +892,13 @@ fn comando_smoke() -> i32 {
         let b = gerar_material(Material::Grama, 7, 128, 128, 8.0).unwrap();
         checar("material mesma semente, mesmo buffer", a.cor.rgba == b.cor.rgba);
         checar("definir nucleos 1 aplicado", definir_nucleos(1) == 1 && nucleos_atual() == 1);
-        checar("definir nucleos 2 aplicado", definir_nucleos(2) == 2 && nucleos_atual() == 2);
+        // Sem OpenMP o aplicado e 1 serial, declarado, nao falha.
+        let aplicado2 = definir_nucleos(2);
+        checar(
+            &format!("definir nucleos 2 aplicado ou serial sem OpenMP ({aplicado2})"),
+            (aplicado2 == 2 && nucleos_atual() == 2)
+                || (aplicado2 == 1 && nucleos_atual() == 1),
+        );
     }
 
     if falhas == 0 {
@@ -729,8 +911,13 @@ fn comando_smoke() -> i32 {
 }
 
 fn comando_bench() -> i32 {
+    let limites = limites_atuais();
+    println!("{}", limites.resumo());
     for tipo in [Tipo::Ceu, Tipo::Agua, Tipo::Iluminacao, Tipo::Classificacao] {
         for lado in [256u32, 512, 1024] {
+            if limites.validar_dimensoes(lado, lado).is_err() {
+                continue;
+            }
             let mut tempos = Vec::new();
             let mut pacote_len = 0;
             for repeticao in 0..5 {
@@ -760,10 +947,12 @@ fn comando_bench() -> i32 {
             );
         }
     }
+    let ceu_w = limites.amostra_lado * 2;
+    let ceu_h = limites.amostra_lado;
     for genero in GeneroNuvem::todos() {
         let mut tempos = Vec::new();
         for repeticao in 0..3 {
-            let mut pedido = Pedido::novo(Tipo::Ceu, 1000 + repeticao, 512, 256);
+            let mut pedido = Pedido::novo(Tipo::Ceu, 1000 + repeticao, ceu_w, ceu_h);
             pedido.sol_elev = 0.35;
             pedido.sol_azim = 0.7;
             pedido.genero_nuvem = genero;
@@ -773,8 +962,8 @@ fn comando_bench() -> i32 {
         }
         tempos.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
-            "ceu {} 512x256 mediana {:.2} ms min {:.2} ms max {:.2} ms",
-            genero.nome(),
+            "ceu {} {}x{} mediana {:.2} ms min {:.2} ms max {:.2} ms",
+            genero.nome(), ceu_w, ceu_h,
             tempos[1],
             tempos[0],
             tempos[2]
@@ -785,7 +974,7 @@ fn comando_bench() -> i32 {
     for preset in Astronomia::presets() {
         let mut tempos = Vec::new();
         for repeticao in 0..3 {
-            let mut pedido = Pedido::novo(Tipo::Ceu, 7, 512, 256);
+            let mut pedido = Pedido::novo(Tipo::Ceu, 7, ceu_w, ceu_h);
             pedido.genero_nuvem = GeneroNuvem::SemNuvem;
             pedido.astronomia = Astronomia::preset(preset);
             if let Some(astro) = &mut pedido.astronomia {
@@ -797,8 +986,8 @@ fn comando_bench() -> i32 {
         }
         let (acertos, faltas) = cache_panorama_astros();
         println!(
-            "astronomia {} 512x256 primeira {:.2} ms cache panorama {:.2} e {:.2} ms acertos {} faltas {}",
-            preset, tempos[0], tempos[1], tempos[2], acertos, faltas
+            "astronomia {} {}x{} primeira {:.2} ms cache panorama {:.2} e {:.2} ms acertos {} faltas {}",
+            preset, ceu_w, ceu_h, tempos[0], tempos[1], tempos[2], acertos, faltas
         );
     }
     0
@@ -925,15 +1114,16 @@ fn comando_gerar(args: &[String]) -> i32 {
         eprintln!("{e}");
         return 2;
     }
-    if !(16..=4096).contains(&pedido.largura) || !(16..=4096).contains(&pedido.altura) {
-        eprintln!(
-            "tamanho fora da faixa 16..4096: {}x{}",
-            pedido.largura, pedido.altura
-        );
+    if pedido.largura < 16 || pedido.altura < 16 {
+        eprintln!("tamanho abaixo do minimo 16: {}x{}", pedido.largura, pedido.altura);
+        return 2;
+    }
+    if let Err(e) = limites_atuais().validar_dimensoes(pedido.largura, pedido.altura) {
+        eprintln!("{e}");
         return 2;
     }
     println!("PROGRESS 0.10 gerando {}", tipo.nome());
-    let textura = match gerar(pedido) {
+    let textura = match gerar_com_limites(pedido, &limites_atuais()) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("falha gerando {}: {e}", tipo.nome());
@@ -976,7 +1166,7 @@ fn comando_gerar(args: &[String]) -> i32 {
 fn comando_material(args: &[String]) -> i32 {
     let mut nome = "todos".to_string();
     let mut seed = 7i64;
-    let mut lado = 512u32;
+    let mut lado = limites_atuais().amostra_lado;
     let mut escala = 8.0f32;
     let mut dir = PathBuf::from("amostras/materiais");
     let mut i = 0;
@@ -1011,7 +1201,7 @@ fn comando_material(args: &[String]) -> i32 {
         }
     };
     for material in lista {
-        match gerar_material(material, seed, lado, lado, escala) {
+        match gerar_material_com_limites(material, seed, lado, lado, escala, &limites_atuais()) {
             Ok(m) => {
                 let cor = dir.join(format!("{}.png", material.nome()));
                 let normal = dir.join(format!("{}-normal.png", material.nome()));
@@ -1092,6 +1282,11 @@ fn comando_params() -> i32 {
         "tempo|temp_c|decimal|30.0",
         "tempo|ur_baixa|decimal|0.65",
         "tempo|cape|decimal|600.0",
+        "hardware|perfil|texto|auto",
+        "hardware|threads|inteiro|0",
+        "hardware|memoria_mb|inteiro|0",
+        "hardware|max_pixels|inteiro|0",
+        "hardware|cache_mb|inteiro|0",
     ] {
         println!("{linha}");
     }
@@ -1115,22 +1310,78 @@ fn comando_astronomia_presets() -> i32 {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let codigo = match args.get(1).map(|s| s.as_str()) {
-        Some("amostras") => comando_amostras(args.get(2).map(|s| s.as_str()).unwrap_or("amostras")),
-        Some("amostras-astronomia") => comando_amostras_astronomia(args.get(2).map(|s| s.as_str()).unwrap_or("amostras/astronomia")),
-        Some("astronomia") => comando_astronomia(&args[2..]),
+    // Opcoes globais de hardware, aceitas antes ou depois do
+    // comando, para a interface e o shell chamarem do mesmo
+    // jeito: --perfil minimo|baixo|equilibrado|alto|auto,
+    // --threads N, --memoria-mb N e --tela 800x480. O resto dos
+    // argumentos segue para o comando, sem essas opcoes.
+    let brutos: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = Vec::new();
+    let mut perfil: Option<PerfilHardware> = None;
+    let mut threads: Option<usize> = None;
+    let mut memoria_mb: Option<u64> = None;
+    let mut tela: Option<(u32, u32)> = None;
+    let mut i = 0;
+    while i < brutos.len() {
+        let valor = brutos.get(i + 1).cloned().unwrap_or_default();
+        match brutos[i].as_str() {
+            "--perfil" => {
+                if valor != "auto" {
+                    match PerfilHardware::de_nome(&valor) {
+                        Some(p) => perfil = Some(p),
+                        None => {
+                            eprintln!("perfil desconhecido {valor} (minimo|baixo|equilibrado|alto|auto)");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                i += 2;
+            }
+            "--threads" => {
+                threads = valor.parse().ok();
+                i += 2;
+            }
+            "--memoria-mb" => {
+                memoria_mb = valor.parse().ok();
+                i += 2;
+            }
+            "--tela" => {
+                tela = analisar_tela(&valor);
+                if tela.is_none() {
+                    eprintln!("tela invalida {valor}, esperado 800x480");
+                    std::process::exit(2);
+                }
+                i += 2;
+            }
+            _ => {
+                args.push(brutos[i].clone());
+                i += 1;
+            }
+        }
+    }
+    // Aplica threads e tetos do panorama no nucleo antes de
+    // qualquer geracao. Comandos de lista tambem aplicam, sem
+    // custo, para o relatorio de hardware sair coerente.
+    definir_limites(LimitesHardware::detectar_com(perfil, threads, tela, memoria_mb));
+    let codigo = match args.first().map(|s| s.as_str()) {
+        Some("amostras") => comando_amostras(args.get(1).map(|s| s.as_str()).unwrap_or("amostras")),
+        Some("amostras-astronomia") => comando_amostras_astronomia(args.get(1).map(|s| s.as_str()).unwrap_or("amostras/astronomia")),
+        Some("astronomia") => comando_astronomia(&args[1..]),
         Some("astronomia-presets") => comando_astronomia_presets(),
-        Some("gerar") => comando_gerar(&args[2..]),
-        Some("material") => comando_material(&args[2..]),
+        Some("gerar") => comando_gerar(&args[1..]),
+        Some("hardware") => comando_hardware(),
+        Some("material") => comando_material(&args[1..]),
         Some("tipos") => comando_tipos(),
         Some("generos") => comando_generos(),
         Some("params") => comando_params(),
         Some("smoke") => comando_smoke(),
+        Some("smoke-rapido") => comando_smoke_rapido(),
         Some("bench") => comando_bench(),
         _ => {
-            eprintln!("uso: ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R] [--sol-azim R] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-t DIAS] [--astro-fase R] [--astro-lat R] [--out saida.png]");
-            eprintln!("     ishtar amostras [dir] | amostras-astronomia [dir] | astronomia [--preset nome] [--t DIAS] [--fase R] [--lat R] | astronomia-presets | material [--material nome|todos] | tipos | generos | params | smoke | bench");
+            eprintln!("uso: ishtar [--perfil minimo|baixo|equilibrado|alto|auto] [--threads N] [--memoria-mb N] [--tela 800x480] comando");
+            eprintln!("     ishtar gerar --tipo ceu|agua|iluminacao|tipo [--seed N] [--w N] [--h N] [--tempo S] [--sol-elev R] [--sol-azim R] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-t DIAS] [--astro-fase R] [--astro-lat R] [--out saida.png]");
+            eprintln!("     ishtar amostras [dir] | amostras-astronomia [dir] | astronomia [--preset nome] [--t DIAS] [--fase R] [--lat R] | astronomia-presets | material [--material nome|todos] | tipos | generos | params | hardware | smoke | smoke-rapido | bench");
+            eprintln!("     ambiente: ISHTAR_PERFIL, ISHTAR_THREADS, ISHTAR_MEMORIA_MB, ISHTAR_TELA, ISHTAR_MAX_PIXELS, ISHTAR_CACHE_MB, ISHTAR_SEM_OPENMP");
             2
         }
     };

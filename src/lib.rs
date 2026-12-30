@@ -11,6 +11,40 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_float, c_int, c_void};
 use std::time::{Duration, Instant};
 
+pub mod hardware;
+pub use hardware::{
+    analisar_tela, aplicar_perfil_detectado, definir_limites, limites_atuais,
+    LimitesHardware, PerfilHardware,
+};
+
+/// Teto absoluto de uma textura, independente de perfil: lado e
+/// area que cabem no indice de 32 bits do nucleo Fortran e num
+/// payload u32 do pacote. O perfil adaptativo aperta bem antes.
+pub const MAX_LADO_ABSOLUTO: u32 = 16384;
+pub const MAX_PIXELS_ABSOLUTO: u64 = 64 * 1024 * 1024;
+
+/// Bytes RGBA de largura por altura, com conta checada. Em 32 bits
+/// a multiplicacao direta estourava usize antes de qualquer erro
+/// limpo, e em u32 estourava ainda mais cedo.
+pub fn bytes_rgba(largura: u32, altura: u32) -> Result<usize, String> {
+    if largura == 0 || altura == 0 {
+        return Err("dimensao zero".to_string());
+    }
+    if largura > MAX_LADO_ABSOLUTO || altura > MAX_LADO_ABSOLUTO {
+        return Err(format!(
+            "lado acima do teto absoluto {MAX_LADO_ABSOLUTO}: {largura}x{altura}"
+        ));
+    }
+    let pixels = largura as u64 * altura as u64;
+    if pixels > MAX_PIXELS_ABSOLUTO {
+        return Err(format!(
+            "area acima do teto absoluto {MAX_PIXELS_ABSOLUTO} pixels: {largura}x{altura}"
+        ));
+    }
+    usize::try_from(pixels * 4)
+        .map_err(|_| "textura nao cabe no espaco de enderecos".to_string())
+}
+
 extern "C" {
     fn ishtar_versao() -> c_int;
     fn ishtar_tempo_atm(
@@ -812,7 +846,22 @@ impl Textura {
     /// largura u32 | altura u32 | semente i64 | tempo f32 | sol_elev f32 |
     /// sol_azim f32 | tamanho_payload u32 | fnv1a64 u64 |
     /// genero_nuvem i32 | payload. Cabecalho de 52 bytes.
+    /// Serializa conferindo o tamanho do payload. O cabecalho e
+    /// little-endian explicito byte a byte, entao o pacote e o
+    /// mesmo em x86, SPARC big-endian e qualquer outra CPU. O
+    /// payload RGBA e ordem de bytes, sem palavra para inverter.
+    pub fn serializar_conferido(&self) -> Result<Vec<u8>, String> {
+        if self.rgba.len() > u32::MAX as usize {
+            return Err("payload acima do u32 do cabecalho do pacote".to_string());
+        }
+        Ok(self.serializar())
+    }
+
     pub fn serializar(&self) -> Vec<u8> {
+        assert!(
+            self.rgba.len() <= u32::MAX as usize,
+            "payload acima do u32 do cabecalho do pacote, use serializar_conferido"
+        );
         let mut out = Vec::with_capacity(52 + self.rgba.len());
         out.extend_from_slice(b"ISHT");
         out.extend_from_slice(&3u16.to_le_bytes());
@@ -845,10 +894,17 @@ pub fn versao_nucleo() -> i32 {
     unsafe { ishtar_versao() }
 }
 
+/// Gera conferindo antes o teto do perfil de hardware. E o
+/// caminho da CLI e do mecanismo. O `gerar` direto so confere o
+/// teto absoluto, para quem chama a biblioteca com o proprio
+/// orcamento nao ser surpreendido por deteccao de maquina.
+pub fn gerar_com_limites(pedido: Pedido, limites: &LimitesHardware) -> Result<Textura, String> {
+    limites.validar_dimensoes(pedido.largura, pedido.altura)?;
+    gerar(pedido)
+}
+
 pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
-    if pedido.largura == 0 || pedido.altura == 0 {
-        return Err("dimensao zero".to_string());
-    }
+    let total_rgba = bytes_rgba(pedido.largura, pedido.altura)?;
     let elev_tempo = match &pedido.astronomia {
         Some(astro) => definir_astronomia(astro)?
             .sois.first().map(|s| s.elevacao_rad)
@@ -865,7 +921,7 @@ pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
         }
     }
     let inicio = Instant::now();
-    let mut rgba = vec![0u8; (pedido.largura as usize) * (pedido.altura as usize) * 4];
+    let mut rgba = vec![0u8; total_rgba];
     let status = unsafe {
         ishtar_gerar_nuvem(
             pedido.tipo as c_int,
@@ -888,6 +944,11 @@ pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
         1 => Err("nucleo Fortran recusou a dimensao".to_string()),
         2 => Err("nucleo Fortran nao conhece o tipo".to_string()),
         3 => Err("nucleo Fortran nao conhece o genero de nuvem".to_string()),
+        99 => Err(
+            "build sem Fortran (ISHTAR_SEM_FORTRAN=1): diagnostico e perfil \
+             funcionam, geracao nao. Compile com um compilador Fortran"
+                .to_string(),
+        ),
         outro => Err(format!("nucleo Fortran retornou status {outro}")),
     }
 }
@@ -895,9 +956,17 @@ pub fn gerar(pedido: Pedido) -> Result<Textura, String> {
 /// Mecanismo com fila simples e cache por chave completa do pedido.
 /// No Temenanki-Server futuro, a fila vira o ponto onde os pedidos dos
 /// clients entram e o cache evita recalcular textura ja transmitida.
+///
+/// O cache tem teto em itens e em bytes pelo perfil de hardware:
+/// 128 texturas de 4096x4096 seriam 8 GiB, teto em itens sozinho
+/// nao protege maquina nenhuma. Despejo do menos usado recente,
+/// textura maior que o teto em bytes nao entra no cache.
 pub struct Mecanismo {
     fila: VecDeque<Pedido>,
     cache: HashMap<Chave, Textura>,
+    ordem: VecDeque<Chave>,
+    bytes_cache: u64,
+    limites: LimitesHardware,
     pub acertos: u64,
     pub faltas: u64,
 }
@@ -909,13 +978,35 @@ impl Default for Mecanismo {
 }
 
 impl Mecanismo {
+    /// Mecanismo com os limites vigentes do processo, detectados
+    /// ou definidos pela CLI com --perfil.
     pub fn novo() -> Self {
+        Self::com_limites(limites_atuais())
+    }
+
+    pub fn com_perfil(perfil: PerfilHardware) -> Self {
+        let atuais = limites_atuais();
+        Self::com_limites(LimitesHardware::do_perfil(
+            perfil,
+            atuais.nucleos_detectados,
+            atuais.memoria_bytes,
+        ))
+    }
+
+    pub fn com_limites(limites: LimitesHardware) -> Self {
         Mecanismo {
             fila: VecDeque::new(),
             cache: HashMap::new(),
+            ordem: VecDeque::new(),
+            bytes_cache: 0,
+            limites,
             acertos: 0,
             faltas: 0,
         }
+    }
+
+    pub fn limites(&self) -> LimitesHardware {
+        self.limites
     }
 
     pub fn enfileirar(&mut self, pedido: Pedido) {
@@ -933,73 +1024,160 @@ impl Mecanismo {
     }
 
     pub fn atender(&mut self, pedido: Pedido) -> Result<(Textura, bool), String> {
+        self.limites.validar_dimensoes(pedido.largura, pedido.altura)?;
         let chave = pedido.chave();
         if let Some(textura) = self.cache.get(&chave) {
             self.acertos += 1;
-            return Ok((textura.clone(), true));
+            let textura = textura.clone();
+            self.tocar(&chave);
+            return Ok((textura, true));
         }
         self.faltas += 1;
         let textura = gerar(pedido)?;
-        // Teto declarado de 128 texturas: relogio acelerado gera
-        // chave nova a cada balde de tempo e o cache nao pode
-        // crescer a sessao inteira. Despeja tudo ao passar do
-        // teto, igual ao cache de sombra do EET.
-        if self.cache.len() >= 128 {
-            self.cache.clear();
+        let bytes = textura.rgba.len() as u64;
+        if self.limites.cache_itens > 0 && bytes <= self.limites.cache_bytes {
+            while self.cache.len() >= self.limites.cache_itens
+                || self.bytes_cache + bytes > self.limites.cache_bytes
+            {
+                if !self.despejar_mais_antiga() {
+                    break;
+                }
+            }
+            if self.cache.len() < self.limites.cache_itens
+                && self.bytes_cache + bytes <= self.limites.cache_bytes
+            {
+                self.bytes_cache += bytes;
+                self.ordem.push_back(chave);
+                self.cache.insert(chave, textura.clone());
+            }
         }
-        self.cache.insert(chave, textura.clone());
         Ok((textura, false))
+    }
+
+    fn tocar(&mut self, chave: &Chave) {
+        if let Some(pos) = self.ordem.iter().position(|c| c == chave) {
+            if let Some(c) = self.ordem.remove(pos) {
+                self.ordem.push_back(c);
+            }
+        }
+    }
+
+    fn despejar_mais_antiga(&mut self) -> bool {
+        while let Some(chave) = self.ordem.pop_front() {
+            if let Some(textura) = self.cache.remove(&chave) {
+                self.bytes_cache = self.bytes_cache.saturating_sub(textura.rgba.len() as u64);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn itens_cache(&self) -> usize {
         self.cache.len()
     }
+
+    pub fn bytes_cache(&self) -> u64 {
+        self.bytes_cache
+    }
 }
 
 /// PNG minimo sem dependencias: blocos stored no zlib, filtro zero.
 /// Serve para amostra e preview; o caminho de transmissao usa serializar().
+///
+/// Escrita em fluxo, linha a linha, com um bloco de 64 KiB de
+/// trabalho: a versao anterior montava o bruto, o zlib e o PNG
+/// inteiros em memoria, tres copias da textura, o que num perfil
+/// minimo e memoria jogada fora. Cabecalhos PNG sao big-endian
+/// explicitos com to_be_bytes, iguais em x86 e SPARC.
 pub fn escrever_png(textura: &Textura, caminho: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
     let (w, h) = (textura.pedido.largura, textura.pedido.altura);
-    let mut bruto = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
-    for y in 0..h as usize {
-        bruto.push(0u8);
-        let ini = y * w as usize * 4;
-        bruto.extend_from_slice(&textura.rgba[ini..ini + w as usize * 4]);
+    let esperado = bytes_rgba(w, h).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+    })?;
+    if textura.rgba.len() != esperado {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "buffer RGBA nao confere com largura e altura do pedido",
+        ));
     }
-    let mut zlib = vec![0x78u8, 0x01];
-    for bloco in bruto.chunks(65535) {
-        let ultimo = bloco.as_ptr() as usize + bloco.len() == bruto.as_ptr() as usize + bruto.len();
-        zlib.push(if ultimo { 1 } else { 0 });
-        zlib.extend_from_slice(&(bloco.len() as u16).to_le_bytes());
-        zlib.extend_from_slice(&(!(bloco.len() as u16)).to_le_bytes());
-        zlib.extend_from_slice(bloco);
-    }
-    zlib.extend_from_slice(&adler32(&bruto).to_be_bytes());
-
-    let mut png = Vec::new();
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::new();
+    let arquivo = std::fs::File::create(caminho)?;
+    let mut saida = std::io::BufWriter::with_capacity(8192, arquivo);
+    saida.write_all(b"\x89PNG\r\n\x1a\n")?;
+    let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&w.to_be_bytes());
     ihdr.extend_from_slice(&h.to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    bloco_png(&mut png, b"IHDR", &ihdr);
-    bloco_png(&mut png, b"IDAT", &zlib);
-    bloco_png(&mut png, b"IEND", &[]);
-    std::fs::write(caminho, png)
+    escrever_bloco_png(&mut saida, b"IHDR", &ihdr)?;
+
+    // Fluxo zlib de blocos stored: cabecalho 0x78 0x01 no primeiro
+    // IDAT, um bloco de ate 65535 bytes crus por IDAT e Adler32
+    // big-endian no fim do ultimo.
+    let linha = w as usize * 4;
+    let mut bloco: Vec<u8> = Vec::with_capacity(65535);
+    let mut primeiro = true;
+    let (mut adler_a, mut adler_b) = (1u32, 0u32);
+    let despejar = |saida: &mut std::io::BufWriter<std::fs::File>,
+                        bloco: &[u8],
+                        ultimo: bool,
+                        primeiro: bool,
+                        adler: u32|
+     -> std::io::Result<()> {
+        let mut dados = Vec::with_capacity(bloco.len() + 11);
+        if primeiro {
+            dados.extend_from_slice(&[0x78, 0x01]);
+        }
+        dados.push(if ultimo { 1 } else { 0 });
+        dados.extend_from_slice(&(bloco.len() as u16).to_le_bytes());
+        dados.extend_from_slice(&(!(bloco.len() as u16)).to_le_bytes());
+        dados.extend_from_slice(bloco);
+        if ultimo {
+            dados.extend_from_slice(&adler.to_be_bytes());
+        }
+        escrever_bloco_png(saida, b"IDAT", &dados)
+    };
+    for y in 0..h as usize {
+        let filtro = [0u8];
+        let row = &textura.rgba[y * linha..(y + 1) * linha];
+        for pedaco in [&filtro[..], row] {
+            for &byte in pedaco {
+                adler_a = (adler_a + byte as u32) % 65521;
+                adler_b = (adler_b + adler_a) % 65521;
+            }
+            let mut resto = pedaco;
+            while !resto.is_empty() {
+                let cabe = (65535 - bloco.len()).min(resto.len());
+                bloco.extend_from_slice(&resto[..cabe]);
+                resto = &resto[cabe..];
+                let mais = !resto.is_empty() || y + 1 < h as usize;
+                if bloco.len() == 65535 && mais {
+                    despejar(&mut saida, &bloco, false, primeiro, 0)?;
+                    primeiro = false;
+                    bloco.clear();
+                }
+            }
+        }
+    }
+    let adler = (adler_b << 16) | adler_a;
+    despejar(&mut saida, &bloco, true, primeiro, adler)?;
+    escrever_bloco_png(&mut saida, b"IEND", &[])?;
+    saida.flush()
 }
 
-fn bloco_png(png: &mut Vec<u8>, nome: &[u8; 4], dados: &[u8]) {
-    png.extend_from_slice(&(dados.len() as u32).to_be_bytes());
-    png.extend_from_slice(nome);
-    png.extend_from_slice(dados);
-    let mut crc_dados = Vec::with_capacity(4 + dados.len());
-    crc_dados.extend_from_slice(nome);
-    crc_dados.extend_from_slice(dados);
-    png.extend_from_slice(&crc32(&crc_dados).to_be_bytes());
+fn escrever_bloco_png(
+    saida: &mut impl std::io::Write,
+    nome: &[u8; 4],
+    dados: &[u8],
+) -> std::io::Result<()> {
+    saida.write_all(&(dados.len() as u32).to_be_bytes())?;
+    saida.write_all(nome)?;
+    saida.write_all(dados)?;
+    let mut crc = crc32_atualizar(0xFFFF_FFFF, nome);
+    crc = crc32_atualizar(crc, dados);
+    saida.write_all(&(!crc).to_be_bytes())
 }
 
-fn crc32(dados: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
+fn crc32_atualizar(mut crc: u32, dados: &[u8]) -> u32 {
     for &b in dados {
         crc ^= b as u32;
         for _ in 0..8 {
@@ -1010,16 +1188,7 @@ fn crc32(dados: &[u8]) -> u32 {
             };
         }
     }
-    !crc
-}
-
-fn adler32(dados: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in dados {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
+    crc
 }
 
 /// Campos do mundo do Enki que a Ishtar pode usar, no contrato lido
@@ -1117,10 +1286,23 @@ extern "C" {
     ) -> c_int;
     fn ishtar_definir_nucleos(n: c_int) -> c_int;
     fn ishtar_nucleos_atual() -> c_int;
+    fn ishtar_definir_limites(
+        panorama_largura: c_int,
+        panorama_vagas: c_int,
+        estrelas: c_int,
+    ) -> c_int;
 }
 
 fn conferir_campos(campos: &CamposEnki) -> Result<usize, String> {
+    // Teto de grade: com n ate 16384 o indice de celula e o indice
+    // RGBA cabem no inteiro de 32 bits do nucleo Fortran em
+    // qualquer CPU. O perfil de hardware nao aperta campos, quem
+    // chama com o mundo na mao decide o orcamento da grade.
+    if campos.n > 16384 {
+        return Err(format!("grade acima do teto 16384: {}", campos.n));
+    }
     let nn = campos.n.checked_mul(campos.n).ok_or("grade grande demais")?;
+    nn.checked_mul(4).ok_or("grade grande demais para RGBA")?;
     if campos.n <= 1 {
         return Err("grade precisa de pelo menos 2 por 2".to_string());
     }
@@ -1269,6 +1451,9 @@ pub fn sol_posicao_dia(
 /// 0,025. Concreto 0,013 fica para objeto construido futuro.
 pub fn mapa_manning(campos: &CamposEnki) -> Vec<f32> {
     let n = campos.n;
+    if n <= 1 || campos.height.len() < n.saturating_mul(n) {
+        return vec![0.025f32; n.saturating_mul(n)];
+    }
     let celula = campos.mundo_m / (n - 1) as f64;
     let mut mapa = vec![0.025f32; n * n];
     for j in 0..n {
@@ -1573,11 +1758,9 @@ pub fn mapa_normal_agua(
     altura: u32,
     tempo: f32,
 ) -> Result<Textura, String> {
-    if largura == 0 || altura == 0 {
-        return Err("dimensao zero no mapa de normais".to_string());
-    }
+    let total = bytes_rgba(largura, altura)?;
     let inicio = Instant::now();
-    let mut rgba = vec![0u8; (largura * altura * 4) as usize];
+    let mut rgba = vec![0u8; total];
     let status = unsafe {
         ishtar_gerar_normal_agua(
             semente,
@@ -1653,6 +1836,19 @@ pub struct TexturaMaterial {
     pub normal: Textura,
 }
 
+/// Material conferindo o teto do perfil antes de gerar.
+pub fn gerar_material_com_limites(
+    material: Material,
+    semente: i64,
+    largura: u32,
+    altura: u32,
+    escala_m: f32,
+    limites: &LimitesHardware,
+) -> Result<TexturaMaterial, String> {
+    limites.validar_dimensoes(largura, altura)?;
+    gerar_material(material, semente, largura, altura, escala_m)
+}
+
 pub fn gerar_material(
     material: Material,
     semente: i64,
@@ -1660,12 +1856,13 @@ pub fn gerar_material(
     altura: u32,
     escala_m: f32,
 ) -> Result<TexturaMaterial, String> {
-    if largura == 0 || altura == 0 || !escala_m.is_finite() || escala_m <= 0.0 {
-        return Err("dimensao ou escala invalida no material".to_string());
+    if !escala_m.is_finite() || escala_m <= 0.0 {
+        return Err("escala invalida no material".to_string());
     }
+    let total = bytes_rgba(largura, altura)?;
     let inicio = Instant::now();
-    let mut cor = vec![0u8; (largura * altura * 4) as usize];
-    let mut normal = vec![0u8; (largura * altura * 4) as usize];
+    let mut cor = vec![0u8; total];
+    let mut normal = vec![0u8; total];
     let status = unsafe {
         ishtar_gerar_material(
             material as c_int,
@@ -1738,6 +1935,20 @@ pub fn definir_nucleos(n: usize) -> usize {
 
 pub fn nucleos_atual() -> usize {
     unsafe { ishtar_nucleos_atual().max(1) as usize }
+}
+
+/// Tetos do panorama de astronomia no nucleo Fortran: largura,
+/// vagas do cache dele e numero de estrelas. E onde o perfil
+/// minimo economiza de verdade, de 4 panoramas de 1024x512 para
+/// 1 de 512x256. Valores sao presos em faixas seguras no nucleo.
+pub fn definir_limites_nucleo(panorama_largura: u32, panorama_vagas: usize, estrelas: usize) {
+    unsafe {
+        ishtar_definir_limites(
+            panorama_largura.clamp(128, 4096) as c_int,
+            panorama_vagas.clamp(1, 4) as c_int,
+            estrelas.min(60000) as c_int,
+        );
+    }
 }
 
 /// Gera textura de tipo, ou tipo iluminado, direto dos campos do Enki.
@@ -2024,7 +2235,18 @@ impl Textura {
     /// formato filtro por linha mais LZ77 descrito em `comprimir`.
     /// Cache e transmissao continuam exatos: a compressao e sem perda
     /// e a ida e volta e conferida no smoke.
+    pub fn serializar_comprimido_conferido(&self) -> Result<Vec<u8>, String> {
+        if self.rgba.len() > u32::MAX as usize {
+            return Err("payload acima do u32 do cabecalho do pacote".to_string());
+        }
+        Ok(self.serializar_comprimido())
+    }
+
     pub fn serializar_comprimido(&self) -> Vec<u8> {
+        assert!(
+            self.rgba.len() <= u32::MAX as usize,
+            "payload acima do u32 do cabecalho do pacote, use serializar_comprimido_conferido"
+        );
         let comprimido = comprimir(&self.rgba, self.pedido.largura as usize);
         let mut out = Vec::with_capacity(52 + comprimido.len());
         out.extend_from_slice(b"ISHT");
@@ -2057,19 +2279,21 @@ pub fn comprimir(rgba: &[u8], largura_px: usize) -> Vec<u8> {
         return lz77_comprimir(rgba);
     }
     let mut filtrado = Vec::with_capacity(rgba.len() + rgba.len() / linha);
+    // Buffers de linha reutilizados: alocar dois Vec por linha
+    // custava tempo e fragmentava em maquina pequena.
+    let mut sub = vec![0u8; linha];
+    let mut up = vec![0u8; linha];
     for (y, row) in rgba.chunks_exact(linha).enumerate() {
         let anterior: Option<&[u8]> = if y == 0 {
             None
         } else {
             Some(&rgba[(y - 1) * linha..y * linha])
         };
-        let mut sub = Vec::with_capacity(linha);
-        let mut up = Vec::with_capacity(linha);
         for i in 0..linha {
             let esq = if i >= 4 { row[i - 4] } else { 0 };
-            sub.push(row[i].wrapping_sub(esq));
+            sub[i] = row[i].wrapping_sub(esq);
             let cima = anterior.map(|a| a[i]).unwrap_or(0);
-            up.push(row[i].wrapping_sub(cima));
+            up[i] = row[i].wrapping_sub(cima);
         }
         let custo = |v: &[u8]| -> u64 {
             v.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum()
@@ -2087,12 +2311,18 @@ pub fn comprimir(rgba: &[u8], largura_px: usize) -> Vec<u8> {
 
 /// Inverso exato de `comprimir`.
 pub fn descomprimir(dados: &[u8], largura_px: usize, altura_px: usize) -> Result<Vec<u8>, String> {
+    let largura32 = u32::try_from(largura_px).map_err(|_| "largura grande demais")?;
+    let altura32 = u32::try_from(altura_px).map_err(|_| "altura grande demais")?;
+    let total = bytes_rgba(largura32, altura32)?;
     let linha = largura_px * 4;
-    let filtrado = lz77_descomprimir(dados, altura_px * (linha + 1))?;
-    if filtrado.len() != altura_px * (linha + 1) {
+    let esperado = altura_px
+        .checked_mul(linha + 1)
+        .ok_or("tamanho descomprimido grande demais")?;
+    let filtrado = lz77_descomprimir(dados, esperado)?;
+    if filtrado.len() != esperado {
         return Err("tamanho descomprimido nao confere".to_string());
     }
-    let mut rgba = vec![0u8; largura_px * altura_px * 4];
+    let mut rgba = vec![0u8; total];
     for y in 0..altura_px {
         let filtro = filtrado[y * (linha + 1)];
         let row = &filtrado[y * (linha + 1) + 1..(y + 1) * (linha + 1)];
@@ -2111,8 +2341,12 @@ pub fn descomprimir(dados: &[u8], largura_px: usize, altura_px: usize) -> Result
 
 fn lz77_comprimir(dados: &[u8]) -> Vec<u8> {
     const HASH_BITS: u32 = 15;
-    let mut tabela = vec![usize::MAX; 1 << HASH_BITS];
-    let mut anterior = vec![usize::MAX; dados.len()];
+    // Posicoes em u32 com sentinela: metade da memoria auxiliar
+    // em CPU de 64 bits e o mesmo formato no fio. Payload acima
+    // de 4 GiB nao existe no pacote, o cabecalho e u32.
+    const NENHUMA: u32 = u32::MAX;
+    let mut tabela = vec![NENHUMA; 1 << HASH_BITS];
+    let mut anterior = vec![NENHUMA; dados.len()];
     let hash = |i: usize| -> usize {
         let v = (dados[i] as u32) << 16 | (dados[i + 1] as u32) << 8 | dados[i + 2] as u32;
         (v.wrapping_mul(0x9E3779B1) >> (32 - HASH_BITS)) as usize
@@ -2133,24 +2367,25 @@ fn lz77_comprimir(dados: &[u8]) -> Vec<u8> {
         let h = hash(i);
         let mut cand = tabela[h];
         anterior[i] = cand;
-        tabela[h] = i;
+        tabela[h] = i as u32;
         let mut melhor_len = 0usize;
         let mut melhor_off = 0usize;
         let mut tentativas = 0;
-        while cand != usize::MAX && i - cand <= 65535 && tentativas < 8 {
+        while cand != NENHUMA && i - cand as usize <= 65535 && tentativas < 8 {
+            let pos = cand as usize;
             let max_len = (dados.len() - i).min(130);
             let mut len = 0;
-            while len < max_len && dados[cand + len] == dados[i + len] {
+            while len < max_len && dados[pos + len] == dados[i + len] {
                 len += 1;
             }
             if len > melhor_len {
                 melhor_len = len;
-                melhor_off = i - cand;
+                melhor_off = i - pos;
                 if len >= 130 {
                     break;
                 }
             }
-            cand = anterior[cand];
+            cand = anterior[pos];
             tentativas += 1;
         }
         if melhor_len >= 4 {
@@ -2162,7 +2397,7 @@ fn lz77_comprimir(dados: &[u8]) -> Vec<u8> {
             while i < fim && i + 3 <= dados.len() {
                 let h = hash(i);
                 anterior[i] = tabela[h];
-                tabela[h] = i;
+                tabela[h] = i as u32;
                 i += 1;
             }
             i = fim;

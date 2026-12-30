@@ -1,7 +1,8 @@
 [package]
 name = "ishtar"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
+rust-version = "1.70"
 description = "Ishtar Open Shaders-Processor: texturas procedurais server-side, nucleo Fortran, mecanismo Rust"
 license = "AGPL-3.0-only"
 
@@ -15,3 +16,8 @@ path = "src/main.rs"
 
 [profile.release]
 opt-level = 3
+# Menos unidades em paralelo: compilar em maquina de 512 MiB nao
+# pode pedir memoria de ThinkPad. Strip corta o binario sem
+# tocar no comportamento.
+codegen-units = 4
+strip = "symbols"

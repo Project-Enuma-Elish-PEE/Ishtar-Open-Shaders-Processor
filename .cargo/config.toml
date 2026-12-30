@@ -1,0 +1,18 @@
+# Alvos CPU somente da Ishtar. So vale ao compilar neste
+# repositorio, nao quando a Ishtar entra como dependencia.
+# EeePC 701: Celeron M, SSE2 e nada alem disso. Sem esta linha o
+# alvo i686 pode emitir instrucao que o 701 nao tem.
+[target.i686-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=pentium-m"]
+
+[target.i586-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=pentium-m"]
+
+# SPARC big-endian: nenhum ajuste de CPU alem do padrao do alvo,
+# para nao fechar a porta em UltraSPARC antigo. Quem compila
+# para uma maquina conhecida pode subir com RUSTFLAGS.
+[target.sparc64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=generic"]
+
+[target.sparc-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=generic"]

@@ -62,6 +62,93 @@ public final class IshtarPreview extends JFrame {
         "por-do-sol-lua"};
     private static final Path CONFIG = Path.of("ishtar.properties");
 
+    // Perfil de hardware da interface, espelho do perfil do
+    // binario Rust. Tela de 800x480, como a do EeePC 701, ou
+    // ISHTAR_PERFIL=minimo ligam o caminho pequeno: janela que
+    // cabe na tela, textura padrao menor, preview ao vivo
+    // desligado e perfil repassado ao processo filho. Sem isso
+    // vale o comportamento de sempre. A interface e opcional, a
+    // CLI continua sendo o caminho CPU somente garantido.
+    static boolean telaPequena() {
+        String tela = System.getenv("ISHTAR_TELA");
+        if (tela != null) {
+            String[] partes = tela.toLowerCase(Locale.ROOT).split("x");
+            if (partes.length == 2) {
+                try {
+                    return Integer.parseInt(partes[0].trim()) <= 800
+                        && Integer.parseInt(partes[1].trim()) <= 480;
+                } catch (NumberFormatException ignored) {
+                    // segue para a tela real
+                }
+            }
+        }
+        try {
+            Dimension scr = Toolkit.getDefaultToolkit().getScreenSize();
+            return scr.width <= 800 && scr.height <= 480;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    static String perfilDeclarado() {
+        String perfil = System.getenv("ISHTAR_PERFIL");
+        if (perfil != null && !perfil.isBlank() && !"auto".equals(perfil)) {
+            return perfil.trim();
+        }
+        return telaPequena() ? "minimo" : null;
+    }
+
+    static boolean perfilMinimo() {
+        String perfil = perfilDeclarado();
+        return "minimo".equals(perfil) || "eeepc".equals(perfil);
+    }
+
+    static int ladoPadrao() {
+        String perfil = perfilDeclarado();
+        if ("minimo".equals(perfil) || "eeepc".equals(perfil)) return 256;
+        if ("baixo".equals(perfil)) return 384;
+        return 512;
+    }
+
+    static int maxLargura() {
+        String perfil = perfilDeclarado();
+        if ("minimo".equals(perfil) || "eeepc".equals(perfil)) return 800;
+        if ("baixo".equals(perfil)) return 1024;
+        return 4096;
+    }
+
+    static int maxAltura() {
+        String perfil = perfilDeclarado();
+        if ("minimo".equals(perfil) || "eeepc".equals(perfil)) return 512;
+        if ("baixo".equals(perfil)) return 1024;
+        return 4096;
+    }
+
+    /** Comando do binario com o perfil inserido, se houver. */
+    static List<String> comandoComPerfil(List<String> comando) {
+        String perfil = perfilDeclarado();
+        if (perfil == null || comando.contains("--perfil")) return comando;
+        List<String> novo = new ArrayList<>(comando);
+        novo.add(1, "--perfil");
+        novo.add(2, perfil);
+        return novo;
+    }
+
+    /** Processo filho com perfil e tela no ambiente, para o
+     *  binario detectar o mesmo que a interface detectou. */
+    static Process iniciarProcesso(List<String> comando) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(comandoComPerfil(comando));
+        String perfil = perfilDeclarado();
+        if (perfil != null) pb.environment().put("ISHTAR_PERFIL", perfil);
+        try {
+            Dimension scr = Toolkit.getDefaultToolkit().getScreenSize();
+            pb.environment().putIfAbsent("ISHTAR_TELA", scr.width + "x" + scr.height);
+        } catch (RuntimeException ignored) {
+            // sem tela, como no headless, o ambiente ja manda
+        }
+        return pb.redirectErrorStream(true).start();
+    }
+
     /**
      * Estado da barra de progresso, puro e testavel sem janela.
      *
@@ -204,15 +291,16 @@ public final class IshtarPreview extends JFrame {
     private final JLabel generoDesc = new JLabel(" ");
     private final JSpinner seed = spin(7L, 0L, 4_294_967_295L, 1L, "0");
     private final JButton rndSeed = new JButton("Aleatória");
-    private final JSpinner width = spin(512, 16, 4096, 16, "0");
-    private final JSpinner height = spin(512, 16, 4096, 16, "0");
+    private final JSpinner width = spin(ladoPadrao(), 16, maxLargura(), 16, "0");
+    private final JSpinner height = spin(ladoPadrao(), 16, maxAltura(), 16, "0");
     private final JSlider tempo = new JSlider(0, 600, 0);
     private final JLabel tempoValor = new JLabel("0.0s");
     private final JSlider solElev = new JSlider(-20, 160, 90);
     private final JLabel solElevValor = new JLabel("0.90");
     private final JSlider solAzim = new JSlider(0, 628, 70);
     private final JLabel solAzimValor = new JLabel("0.70");
-    private final JCheckBox aoVivo = new JCheckBox("Preview ao vivo ao mudar parâmetro", true);
+    private final JCheckBox aoVivo = new JCheckBox(
+        "Preview ao vivo ao mudar parâmetro", !perfilMinimo());
     private final JCheckBox animar = new JCheckBox("Animar tempo (água e nuvem)", false);
     private final JComboBox<String> presetTempo = new JComboBox<>(PRESETS_TEMPO);
     private final JSpinner tempAr = spin(30.0, -20.0, 45.0, 0.5, "0.0");
@@ -243,7 +331,8 @@ public final class IshtarPreview extends JFrame {
     private final JButton amostras = new JButton("Gerar amostras");
     private final JButton bench = new JButton("Bench");
     private final JButton stop = new JButton("Parar");
-    private final JTextArea log = new JTextArea(10, 80);
+    private final JTextArea log = new JTextArea(
+        telaPequena() ? 5 : 10, telaPequena() ? 48 : 80);
     private final JLabel status = new JLabel(" pronto");
     private final JProgressBar progressBar = new JProgressBar(0, 100);
     private final FluxoProgresso fluxoProgresso = new FluxoProgresso();
@@ -301,8 +390,10 @@ public final class IshtarPreview extends JFrame {
         tipo.setSelectedItem(cfg.getProperty("tipo", "agua"));
         genero.setSelectedItem(cfg.getProperty("genero", "cumulus"));
         seed.setValue(longCfg("seed", 7L));
-        width.setValue((int) longCfg("width", 512));
-        height.setValue((int) longCfg("height", 512));
+        width.setValue(Math.max(16, Math.min(maxLargura(),
+            (int) longCfg("width", ladoPadrao()))));
+        height.setValue(Math.max(16, Math.min(maxAltura(),
+            (int) longCfg("height", ladoPadrao()))));
         tempo.setValue((int) Math.round(doubleCfg("tempo", 0) * 10));
         solElev.setValue((int) Math.round(doubleCfg("solElev", 0.9) * 100));
         solAzim.setValue((int) Math.round(doubleCfg("solAzim", 0.7) * 100));
@@ -362,7 +453,7 @@ public final class IshtarPreview extends JFrame {
         lower.setResizeWeight(0.72);
         JSplitPane main = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, settingsScroll(), lower);
         main.setResizeWeight(0.30);
-        main.setDividerLocation(470);
+        main.setDividerLocation(telaPequena() ? 300 : 470);
 
         setLayout(new BorderLayout());
         add(toolbar(), BorderLayout.NORTH);
@@ -373,9 +464,12 @@ public final class IshtarPreview extends JFrame {
         setRunning(false);
         refreshSamples();
         Dimension scr = Toolkit.getDefaultToolkit().getScreenSize();
-        int w = (int) longCfg("winW", 1280);
-        int h = (int) longCfg("winH", 840);
-        setSize(Math.max(900, Math.min(w, scr.width)), Math.max(600, Math.min(h, scr.height)));
+        int w = (int) longCfg("winW", telaPequena() ? scr.width : 1280);
+        int h = (int) longCfg("winH", telaPequena() ? scr.height : 840);
+        // Janela nunca maior que a tela: em 800x480 o minimo
+        // antigo de 900x600 nascia cortado.
+        setSize(Math.min(scr.width, Math.max(640, w)),
+                Math.min(scr.height, Math.max(420, h)));
         setLocationRelativeTo(null);
         append("Ishtar pronta. Gerar calcula a textura no Fortran e mostra o preview.");
         SwingUtilities.invokeLater(this::loadTipos);
@@ -1054,7 +1148,7 @@ public final class IshtarPreview extends JFrame {
         Thread t = new Thread(() -> {
             int codigo = -1;
             try {
-                Process p = new ProcessBuilder(comando).redirectErrorStream(true).start();
+                Process p = iniciarProcesso(comando);
                 processo = p;
                 try (BufferedReader r = new BufferedReader(
                         new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
@@ -1205,7 +1299,9 @@ public final class IshtarPreview extends JFrame {
     private void togglePreviewWindow() {
         if (previewWindow == null) {
             previewWindow = new JFrame("Ishtar: preview");
-            previewWindow.setSize(760, 760);
+            Dimension scr = Toolkit.getDefaultToolkit().getScreenSize();
+            previewWindow.setSize(Math.min(760, scr.width),
+                                  Math.min(760, scr.height));
             previewWindow.add(previewWindowView);
             previewWindow.setLocationRelativeTo(this);
             previewWindow.addWindowListener(new WindowAdapter() {
@@ -1223,7 +1319,7 @@ public final class IshtarPreview extends JFrame {
         Thread t = new Thread(() -> {
             List<String> out = new ArrayList<>();
             try {
-                Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+                Process p = iniciarProcesso(cmd);
                 try (BufferedReader r = new BufferedReader(
                         new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
@@ -1582,7 +1678,7 @@ public final class IshtarPreview extends JFrame {
                     "--tempo", "3.0", "--sol-elev", "0.65", "--sol-azim", "0.7",
                     "--genero", "cumulus",
                     "--out", out.toString());
-                Process processo = new ProcessBuilder(comando).redirectErrorStream(true).start();
+                Process processo = iniciarProcesso(comando);
                 System.out.print(new String(processo.getInputStream().readAllBytes(),
                     StandardCharsets.UTF_8));
                 if (processo.waitFor() != 0) System.exit(1);

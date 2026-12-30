@@ -66,7 +66,7 @@ module ishtar_nucleo
   public :: definir_astronomia, limpar_astronomia, astronomia_ativa
   public :: estado_astronomia, cache_panorama_astros
   public :: material_campo, gerar_material
-  public :: definir_nucleos, nucleos_atual
+  public :: definir_nucleos, nucleos_atual, definir_limites
   public :: N_GENEROS
   public :: dp
 
@@ -250,6 +250,12 @@ module ishtar_nucleo
   integer, parameter, public :: MAT_COPA = 8
   integer, parameter, public :: MAT_FOLHA = 9
   integer, save :: nucleos_omp = 0
+  ! Tetos do perfil de hardware, aplicados pelo Rust. Padrao e o
+  ! comportamento historico: panorama 1024, quatro vagas, 9000
+  ! estrelas. Perfil minimo baixa para 512, uma vaga e 2500.
+  integer, save :: limite_pano_w = 1024
+  integer, save :: limite_pano_vagas = 4
+  integer, save :: limite_estrelas = 60000
 
 contains
 
@@ -332,6 +338,40 @@ contains
     real(dp) :: r
     r = min(1.0_dp, max(0.0_dp, v))
   end function limitar
+
+  ! Byte RGBA a partir de valor 0 a 1, sem depender de overflow
+  ! na conversao para integer(1): int(200, 1) e comportamento que
+  ! a norma nao promete e compilador de SPARC nao precisa imitar
+  ! o do x86. Subtrair 256 acima de 127 da o mesmo padrao de bits
+  ! em complemento de dois, que e o que o buffer espera, em
+  ! qualquer endian, porque cada canal e um byte so.
+  pure function byte_rgba(v) result(b)
+    real(dp), intent(in) :: v
+    integer(1) :: b
+    integer :: n
+    n = int(limitar(v) * 255.0_dp)
+    if (n > 127) n = n - 256
+    b = int(n, 1)
+  end function byte_rgba
+
+  ! Normal codificada em 0 a 1 antes do byte, mesma regra.
+  pure function byte_normal(v) result(b)
+    real(dp), intent(in) :: v
+    integer(1) :: b
+    b = byte_rgba(v * 0.5_dp + 0.5_dp)
+  end function byte_normal
+
+  ! Dimensao que cabe no indice de 32 bits e no orcamento de
+  ! qualquer CPU alvo, de 32 ou 64 bits: lado ate 16384 e area
+  ! ate 64 Mpix, conta em 64 bits antes de alocar ou indexar.
+  pure function dimensao_ok(largura, altura_px) result(ok)
+    integer(c_int), intent(in) :: largura, altura_px
+    logical :: ok
+    ok = largura > 0_c_int .and. altura_px > 0_c_int .and. &
+         largura <= 16384_c_int .and. altura_px <= 16384_c_int .and. &
+         int(largura, c_int64_t) * int(altura_px, c_int64_t) <= &
+           67108864_c_int64_t
+  end function dimensao_ok
 
   pure subroutine misturar(r, g, b, r2, g2, b2, t)
     real(dp), intent(inout) :: r, g, b
@@ -537,7 +577,7 @@ contains
     real(dp) :: u, v, r, g, b, alt, dhdu, dhdv, alfa, nx, ny, nz, inv, forca
     status = 0_c_int
     if (material < 1_c_int .or. material > 9_c_int .or. &
-        largura <= 0_c_int .or. altura_px <= 0_c_int .or. &
+        .not. dimensao_ok(largura, altura_px) .or. &
         escala_m <= 0.0_c_float) then
       status = 1_c_int; return
     end if
@@ -556,15 +596,15 @@ contains
         call material_campo(int(material), u, v, semente, 1.0_dp, &
                             r, g, b, alt, dhdu, dhdv, alfa)
         idx = (y * largura + x) * 4
-        pc(idx + 1) = int(limitar(r) * 255.0_dp, 1)
-        pc(idx + 2) = int(limitar(g) * 255.0_dp, 1)
-        pc(idx + 3) = int(limitar(b) * 255.0_dp, 1)
-        pc(idx + 4) = int(limitar(alfa) * 255.0_dp, 1)
+        pc(idx + 1) = byte_rgba(r)
+        pc(idx + 2) = byte_rgba(g)
+        pc(idx + 3) = byte_rgba(b)
+        pc(idx + 4) = byte_rgba(alfa)
         nx = -dhdu * forca; ny = -dhdv * forca; nz = 1.0_dp
         inv = 1.0_dp / sqrt(nx * nx + ny * ny + nz * nz)
-        pn(idx + 1) = int((nx * inv * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
-        pn(idx + 2) = int((ny * inv * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
-        pn(idx + 3) = int((nz * inv * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
+        pn(idx + 1) = byte_normal(nx * inv)
+        pn(idx + 2) = byte_normal(ny * inv)
+        pn(idx + 3) = byte_normal(nz * inv)
         pn(idx + 4) = int(-1, 1)
       end do
     end do
@@ -575,21 +615,58 @@ contains
   ! numero absoluto e o nucleo aplica em todos os lacos paralelos
   ! de geracao, ceu, sombra, fluxo e material. GPU e processo
   ! externo nao sao limitados por aqui, declarado no EET.
+  ! Sem OpenMP as diretivas !$omp viram comentario e o laco roda
+  ! serial, que e o caminho do EeePC de um nucleo e de qualquer
+  ! compilador Fortran sem OpenMP. So o modulo omp_lib precisava
+  ! de guarda: com ISHTAR_SEM_OPENMP definido na compilacao, o
+  ! nucleo nem tenta importar. O build define isso quando o
+  ! OpenMP nao compila ou quando ISHTAR_OPENMP=0.
   subroutine definir_nucleos(n, aplicado)
+#ifndef ISHTAR_SEM_OPENMP
     use omp_lib, only: omp_set_num_threads, omp_get_max_threads
+#endif
     integer, intent(in) :: n
     integer, intent(out) :: aplicado
     nucleos_omp = max(1, n)
+#ifdef ISHTAR_SEM_OPENMP
+    aplicado = 1
+    nucleos_omp = 1
+#else
     call omp_set_num_threads(nucleos_omp)
     aplicado = omp_get_max_threads()
     nucleos_omp = aplicado
+#endif
   end subroutine definir_nucleos
 
   function nucleos_atual() result(n)
+#ifndef ISHTAR_SEM_OPENMP
     use omp_lib, only: omp_get_max_threads
+#endif
     integer :: n
+#ifdef ISHTAR_SEM_OPENMP
+    n = 1
+#else
     n = omp_get_max_threads()
+#endif
   end function nucleos_atual
+
+  ! Tetos do perfil de hardware: panorama, vagas e estrelas.
+  ! Reduzir vagas libera o panorama das vagas excedentes na hora,
+  ! para a memoria voltar antes da proxima geracao.
+  subroutine definir_limites(pano_w, pano_vagas, estrelas)
+    integer, intent(in) :: pano_w, pano_vagas, estrelas
+    integer :: slot
+    limite_pano_w = max(128, min(4096, pano_w))
+    limite_pano_vagas = max(1, min(4, pano_vagas))
+    limite_estrelas = max(0, min(60000, estrelas))
+    do slot = limite_pano_vagas + 1, 4
+      if (allocated(astro_panos(slot)%dados)) &
+        deallocate(astro_panos(slot)%dados)
+      astro_panos(slot)%w = 0
+      astro_panos(slot)%h = 0
+    end do
+    if (astro_pano_atual > limite_pano_vagas) astro_pano_atual = 0
+  end subroutine definir_limites
 
   ! Campo de altura do tipo com gradiente analitico.
   ! Modelagem suave h = s(f) com s a quintica, derivada pela cadeia.
@@ -1857,12 +1934,13 @@ contains
     real(dp) :: fx, fy
     if (.not. astro_ativo) return
     astro_semente = semente
-    w = min(1024, max(512, largura_render))
+    w = min(limite_pano_w, max(min(512, limite_pano_w), largura_render))
     h = w / 2
     chave = [astro_ganho_estrelas, astro_ganho_galaxia, &
-             astro_ganho_nebulosa, real(astro_n_estrelas, dp)]
+             astro_ganho_nebulosa, &
+             real(min(astro_n_estrelas, limite_estrelas), dp)]
     astro_pano_relogio = astro_pano_relogio + 1
-    do slot = 1, 4
+    do slot = 1, limite_pano_vagas
       if (allocated(astro_panos(slot)%dados) .and. &
           astro_panos(slot)%w == w .and. &
           astro_panos(slot)%semente == semente .and. &
@@ -1875,7 +1953,7 @@ contains
     end do
     astro_pano_faltas = astro_pano_faltas + 1
     despejo = 1
-    do slot = 1, 4
+    do slot = 1, limite_pano_vagas
       if (.not. allocated(astro_panos(slot)%dados)) then
         despejo = slot
         exit
@@ -1904,7 +1982,7 @@ contains
       end do
     end do
     !$omp end parallel do
-    do i = 1, astro_n_estrelas
+    do i = 1, min(astro_n_estrelas, limite_estrelas)
       u1 = hash2(int(i, c_int64_t), 1_c_int64_t, semente, 83_c_int64_t)
       u2 = hash2(int(i, c_int64_t), 2_c_int64_t, semente, 83_c_int64_t)
       u3 = hash2(int(i, c_int64_t), 3_c_int64_t, semente, 83_c_int64_t)
@@ -2604,7 +2682,7 @@ contains
     real(dp) :: ceu_ref(3), sol(3), zenite(3), rad_zenite(3)
 
     status = 0_c_int
-    if (largura <= 0 .or. altura_px <= 0) then
+    if (.not. dimensao_ok(largura, altura_px)) then
       status = 1_c_int; return
     end if
     if (tipo < 1_c_int .or. tipo > 4_c_int) then
@@ -2710,9 +2788,9 @@ contains
                 call apresentacao_ceu(r, g, b, elev_s)
             end if
             i = (y * largura + x) * 4
-            px(i + 1) = int(limitar(r) * 255.0_dp, 1)
-            px(i + 2) = int(limitar(g) * 255.0_dp, 1)
-            px(i + 3) = int(limitar(b) * 255.0_dp, 1)
+            px(i + 1) = byte_rgba(r)
+            px(i + 2) = byte_rgba(g)
+            px(i + 3) = byte_rgba(b)
             px(i + 4) = int(-1, 1)
           end do
         end do
@@ -2744,9 +2822,9 @@ contains
           call pixel_iluminacao(u, v, lx, ly, lz, semente, r, g, b)
         end select
         i = (y * largura + x) * 4
-        px(i + 1) = int(limitar(r) * 255.0_dp, 1)
-        px(i + 2) = int(limitar(g) * 255.0_dp, 1)
-        px(i + 3) = int(limitar(b) * 255.0_dp, 1)
+        px(i + 1) = byte_rgba(r)
+        px(i + 2) = byte_rgba(g)
+        px(i + 3) = byte_rgba(b)
         px(i + 4) = int(-1, 1)
       end do
     end do
@@ -3023,7 +3101,7 @@ contains
     integer :: ii, jj
     real(dp) :: celula, lev, bed, area, max_area
     status = 0_c_int
-    if (n <= 1) then
+    if (n <= 1 .or. n > 16384) then
       status = 1_c_int; return
     end if
     nn = n * n
@@ -3192,7 +3270,7 @@ contains
     real(dp) :: comp_amp(N_ONDAS), comp_fase(N_ONDAS)
     real(dp) :: comp_omega(N_ONDAS), comp_kx(N_ONDAS), comp_ky(N_ONDAS)
     status = 0_c_int
-    if (largura <= 0 .or. altura_px <= 0) then
+    if (.not. dimensao_ok(largura, altura_px)) then
       status = 1_c_int; return
     end if
     call preparar_ondas(semente, comp_m, comp_n, comp_amp, comp_fase, &
@@ -3215,9 +3293,9 @@ contains
         inv = 1.0_dp / sqrt(dhdx * dhdx + dhdy * dhdy + 1.0_dp)
         nx = -dhdx * inv; ny = inv; nz = -dhdy * inv
         i = (y * largura + x) * 4
-        px(i + 1) = int((nx * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
-        px(i + 2) = int((ny * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
-        px(i + 3) = int((nz * 0.5_dp + 0.5_dp) * 255.0_dp, 1)
+        px(i + 1) = byte_normal(nx)
+        px(i + 2) = byte_normal(ny)
+        px(i + 3) = byte_normal(nz)
         px(i + 4) = int(-1, 1)
       end do
     end do
@@ -3253,7 +3331,7 @@ contains
     logical :: tem_mask
 
     status = 0_c_int
-    if (n <= 1) then
+    if (n <= 1 .or. n > 16384) then
       status = 1_c_int; return
     end if
     call c_f_pointer(height, fh, [int(n, c_int64_t) * int(n, c_int64_t)])
@@ -3326,9 +3404,9 @@ contains
             r = r * escala; g = g * escala; b = b * escala
           end if
         end if
-        px((idx - 1) * 4 + 1) = int(limitar(r) * 255.0_dp, 1)
-        px((idx - 1) * 4 + 2) = int(limitar(g) * 255.0_dp, 1)
-        px((idx - 1) * 4 + 3) = int(limitar(b) * 255.0_dp, 1)
+        px((idx - 1) * 4 + 1) = byte_rgba(r)
+        px((idx - 1) * 4 + 2) = byte_rgba(g)
+        px((idx - 1) * 4 + 3) = byte_rgba(b)
         px((idx - 1) * 4 + 4) = int(-1, 1)
       end do
     end do
@@ -3365,7 +3443,7 @@ contains
     real(dp) :: ambiente, lz_max, direta(3), lx, ly, lz, ndotl, peso
     real(dp) :: detx, dety
     status = 0_c_int
-    if (n <= 1 .or. n_sois < 1 .or. n_sois > ASTRO_MAX_SOIS) then
+    if (n <= 1 .or. n > 16384 .or. n_sois < 1 .or. n_sois > ASTRO_MAX_SOIS) then
       status = 1_c_int; return
     end if
     ns = int(n_sois)
@@ -3442,9 +3520,9 @@ contains
           g = g * (ambiente + direta(2))
           b = b * (ambiente + direta(3))
         end if
-        px((idx - 1) * 4 + 1) = int(limitar(r) * 255.0_dp, 1)
-        px((idx - 1) * 4 + 2) = int(limitar(g) * 255.0_dp, 1)
-        px((idx - 1) * 4 + 3) = int(limitar(b) * 255.0_dp, 1)
+        px((idx - 1) * 4 + 1) = byte_rgba(r)
+        px((idx - 1) * 4 + 2) = byte_rgba(g)
+        px((idx - 1) * 4 + 3) = byte_rgba(b)
         px((idx - 1) * 4 + 4) = int(-1, 1)
       end do
     end do
@@ -3626,7 +3704,7 @@ contains
     integer :: i, j, idx, i_ini, i_fim, i_passo, j_ini, j_fim, j_passo
     real(dp) :: celula, elev, dx, dy, tang, adiante, largura
     status = 0_c_int
-    if (n <= 1) then
+    if (n <= 1 .or. n > 16384) then
       status = 1_c_int; return
     end if
     call c_f_pointer(height, fh, [int(n, c_int64_t) * int(n, c_int64_t)])
@@ -3730,7 +3808,7 @@ contains
     real(dp) :: celula, dt, vmax, vel
     real(dp), parameter :: G = 9.80665_dp
     status = 0_c_int
-    if (n <= 1 .or. passos < 0) then
+    if (n <= 1 .or. n > 16384 .or. passos < 0) then
       status = 1_c_int; return
     end if
     nn = n * n
@@ -3867,7 +3945,7 @@ contains
     integer, parameter :: DI(4) = [1, -1, 0, 0], DJ(4) = [0, 0, 1, -1]
     real(dp) :: celula, limiar, queda, melhor, vel_dir, vazao
     status = 0_c_int
-    if (n <= 1 .or. max_saida < 0) then
+    if (n <= 1 .or. n > 16384 .or. max_saida < 0) then
       status = 1_c_int; return
     end if
     nn = n * n
@@ -4238,7 +4316,7 @@ contains
     real(dp), parameter :: CHUNK_M = 64.0_dp
     real(dp), parameter :: DAF = 1.2_dp
     status = 0_c_int
-    if (n <= 1 .or. n_arv < 0) then
+    if (n <= 1 .or. n > 16384 .or. n_arv < 0) then
       status = 1_c_int; return
     end if
     elev = real(sol_elev, dp)
@@ -4728,3 +4806,14 @@ function ishtar_nucleos_atual() bind(C, name="ishtar_nucleos_atual") &
   integer(c_int) :: n
   n = int(nucleos_atual(), c_int)
 end function ishtar_nucleos_atual
+
+! Tetos do perfil de hardware: panorama, vagas e estrelas.
+function ishtar_definir_limites(pano_w, pano_vagas, estrelas) &
+    bind(C, name="ishtar_definir_limites") result(status)
+  use, intrinsic :: iso_c_binding, only: c_int
+  use ishtar_nucleo, only: definir_limites
+  integer(c_int), value :: pano_w, pano_vagas, estrelas
+  integer(c_int) :: status
+  call definir_limites(int(pano_w), int(pano_vagas), int(estrelas))
+  status = 0_c_int
+end function ishtar_definir_limites

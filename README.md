@@ -169,12 +169,31 @@ ferramenta, nao API existente do Temenanki.
 Um comando so:
 
 ```
-./run.sh          compila, gera as amostras e abre a interface de gerador
-./run.sh smoke    compila e roda o smoke headless, sem janela
+./run.sh                compila, gera as amostras e abre a interface
+./run.sh smoke          smoke completo, sem janela
+./run.sh smoke-rapido   smoke curto, para maquina pequena
+./run.sh hardware       relatorio do perfil de hardware
 ```
 
-O `run.sh` detecta Rust, Java 17 ou maior e gfortran com OpenMP. Se
-faltar gfortran, ele baixa uma toolchain portatil para
+Perfil de hardware adaptativo CPU somente, pedido de Mateus em
+2026-12-30: do Asus EeePC 701, Celeron M 900 MHz, 512 MiB, x86 de
+32 bits e tela 800x480, ate ThinkPad P recente, com SPARC e
+UltraSPARC cobertos no desenho. O perfil minimo aceita 800x480 e
+512x512, cache de 8 MiB em bytes, uma thread, panorama de
+astronomia 512x256 com uma vaga e amostras 256. O alto libera
+4096x4096, cache de 256 MiB e ate 64 threads. Deteccao por
+memoria, cgroup, tela e nucleos, com `--perfil`, `--threads`,
+`--memoria-mb`, `--tela` e variaveis `ISHTAR_*` por cima. Sem
+OpenMP o nucleo roda serial com o mesmo resultado, e sem Fortran
+existe stub de diagnostico com status 99, sem fingir textura.
+Tabela, contas de memoria, endian big-endian, 32 bits e o que
+ainda nao foi provado em hardware real em
+[docs/COMPATIBILIDADE.md](docs/COMPATIBILIDADE.md).
+
+O `run.sh` detecta Rust, Java 17 ou maior e gfortran. Maquina
+pequena, x86 de 32 bits e SPARC nunca baixam toolchain. Em
+maquina comum sem gfortran nenhum, ele baixa uma toolchain
+portatil para
 `~/.cache/enuma-elish/toolchain`, sem sudo e sem tocar no sistema:
 micromamba do micro.mamba.pm e gfortran do conda-forge, cerca de
 200 MB de download no linux-64, uma vez so, reaproveitada depois e
@@ -748,6 +767,20 @@ particula no poco como efeito local desligavel por distancia.
 Ideias reimplementadas do Ravine (MIT) e do Space3d
 (Apache-2.0), sem codigo deles. Avisos de origem ficam aqui e
 no commit que introduziu cada trecho.
+
+## Compatibilidade de hardware 0.14.0
+
+Pedido de Mateus em 2026-12-30: CPU somente do EeePC 701 ao
+ThinkPad P, SPARC e UltraSPARC cobertos. Entrou perfil adaptativo
+minimo, baixo, equilibrado e alto com teto de resolucao, cache em
+bytes, threads, panorama e amostras por perfil, CLI e ambiente
+para declarar a maquina, comando hardware e smoke-rapido. Build
+sonda OpenMP por compilador e cai para serial sem ele, stub sem
+Fortran so para diagnostico, alvo i686 preso em pentium-m, contas
+checadas para 32 bits, byte RGBA sem depender de overflow e PNG
+escrito em fluxo. Interface Java cabe em 800x480 com heap pelo
+perfil. Detalhe e limites honestos em
+[docs/COMPATIBILIDADE.md](docs/COMPATIBILIDADE.md).
 
 ## Licenca
 
