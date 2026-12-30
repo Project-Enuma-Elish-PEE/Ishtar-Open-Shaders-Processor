@@ -1959,9 +1959,9 @@ pub fn desenhar_arvores(mut base: Textura, marcas: &[MarcaArvore], atenuar_fundo
         // por pixel, borda irregular por angulo, tronco curto
         // marrom embaixo do centro. Centro mantem a cor da
         // especie exata, contrato dos testes e da legenda.
-        let semente_marca = marca.i as i64 * 73856093
-            ^ marca.j as i64 * 19349663
-            ^ marca.especie.len() as i64 * 83492791;
+        let semente_marca = (marca.i as i64 * 73856093)
+            ^ (marca.j as i64 * 19349663)
+            ^ (marca.especie.len() as i64 * 83492791);
         for dj in -raio..=raio + raio / 2 {
             for di in -raio..=raio {
                 let ang = (dj as f32).atan2(di as f32);
@@ -1987,7 +1987,7 @@ pub fn desenhar_arvores(mut base: Textura, marcas: &[MarcaArvore], atenuar_fundo
                 }
                 if dj > raio {
                     let casca = 0.75
-                        + 0.45 * hash_marca(semente_marca, di as i64 * 3, dj as i64);
+                        + 0.45 * hash_marca(semente_marca, di * 3, dj);
                     base.rgba[k] = (96.0 * casca).min(255.0) as u8;
                     base.rgba[k + 1] = (62.0 * casca).min(255.0) as u8;
                     base.rgba[k + 2] = (38.0 * casca).min(255.0) as u8;
@@ -1996,10 +1996,10 @@ pub fn desenhar_arvores(mut base: Textura, marcas: &[MarcaArvore], atenuar_fundo
                 }
                 let bloco = hash_marca(
                     semente_marca,
-                    (di.div_euclid(2)) as i64,
-                    (dj.div_euclid(2)) as i64,
+                    di.div_euclid(2),
+                    dj.div_euclid(2),
                 );
-                let grao = hash_marca(semente_marca, di as i64 * 7, dj as i64 * 13);
+                let grao = hash_marca(semente_marca, di * 7, dj * 13);
                 let borda = di * di + dj * dj > (raio - 1) * (raio - 1);
                 let fator = if di == 0 && dj == 0 {
                     1.0

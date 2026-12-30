@@ -736,8 +736,19 @@ A, zero no vao entre celulas e um dentro da folha, para o
 recorte da folhagem no 3D do EET sem apagar a folha do modelo
 da Haruna. Os outros oito materiais seguem opacos.
 
+## Detalhe por posicao, tile e agua em duas escalas 0.13.0
+
+`detalhe_mundo` deriva detalhe miudo do hash da posicao em
+metros, para detalhe e fundo quebrarem igual dos dois lados da
+borda da regiao. `chave_tile` alinha o tile a grade, para
+regerar so o tocado. `AguaDuasEscalas` mantem o campo
+cientifico do Fortran mandando, com lamina no labio e
+particula no poco como efeito local desligavel por distancia.
+
+Ideias reimplementadas do Ravine (MIT) e do Space3d
+(Apache-2.0), sem codigo deles. Avisos de origem ficam aqui e
+no commit que introduziu cada trecho.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.
-
-Detalhe por hash da posicao no mundo, tile alinhado a grade e agua em duas escalas reimplementam ideias do Ravine (MIT) e do Space3d (Apache-2.0), sem codigo deles.

@@ -920,7 +920,7 @@ fn comando_gerar(args: &[String]) -> i32 {
     };
     let validacao = faixa("tempo", pedido.tempo, 0.0, 3600.0)
         .and_then(|_| faixa("sol-elev", pedido.sol_elev, -0.2, 1.6))
-        .and_then(|_| faixa("sol-azim", pedido.sol_azim, 0.0, 6.2832));
+        .and_then(|_| faixa("sol-azim", pedido.sol_azim, 0.0, std::f32::consts::TAU));
     if let Err(e) = validacao {
         eprintln!("{e}");
         return 2;
@@ -970,9 +970,6 @@ fn comando_gerar(args: &[String]) -> i32 {
     );
     0
 }
-
-/// Lista os geradores para a interface montar o combo, como o
-/// `enki species` monta o da aba Natureza: nome|descricao.
 
 /// Amostras de material: cor e normal de um material ou de
 /// todos, tile periodico pronto para repetir no terreno.
@@ -1040,6 +1037,8 @@ fn comando_material(args: &[String]) -> i32 {
     0
 }
 
+/// Lista os geradores para a interface montar o combo, como o
+/// `enki species` monta o da aba Natureza: nome|descricao.
 fn comando_tipos() -> i32 {
     for (nome, desc) in [
         ("ceu", "Ceu: atmosfera esferica, ozonio e nuvem volumetrica por genero"),
