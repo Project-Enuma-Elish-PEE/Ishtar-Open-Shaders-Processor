@@ -782,6 +782,18 @@ escrito em fluxo. Interface Java cabe em 800x480 com heap pelo
 perfil. Detalhe e limites honestos em
 [docs/COMPATIBILIDADE.md](docs/COMPATIBILIDADE.md).
 
+## Compressao com memoria fixa 0.14.1
+
+Repasse pedido por Mateus em 2026-12-30. A cadeia hash do LZ77
+guardava uma posicao u32 por byte filtrado, 4 bytes auxiliares
+por byte, mesmo com janela util de 65535 bytes. Agora as
+ligacoes vivem num anel fixo de 65536 posicoes, 256 KiB no
+maximo, independente do tamanho da textura, e a saida
+comprimida continua a mesma porque candidato fora da janela ja
+era descartado. A descompressao tambem recusa expansao alem do
+tamanho esperado antes de crescer o buffer. Smoke confere ida e
+volta exata alem da janela e a recusa de expansao.
+
 ## Licenca
 
 AGPL v3, como o Enki e o Temenanki. Ver `LICENSE`.

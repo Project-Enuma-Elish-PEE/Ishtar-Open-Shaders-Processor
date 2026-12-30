@@ -506,6 +506,28 @@ fn comando_smoke() -> i32 {
         );
     }
 
+    // Janela LZ maior que 65535 bytes: anel de ligacoes nao pode
+    // mudar a ida e volta, e expansao alem do esperado e recusada
+    // antes de crescer o buffer.
+    {
+        let mut grande = vec![0u8; 256 * 80 * 4];
+        for (i, b) in grande.iter_mut().enumerate() {
+            *b = ((i / 4) % 251) as u8;
+        }
+        let comp = comprimir(&grande, 256);
+        let volta = descomprimir(&comp, 256, 80).unwrap();
+        checar(
+            "compressao alem da janela ida e volta exata",
+            volta == grande && comp.len() < grande.len(),
+        );
+        let mut malicioso = vec![127u8];
+        malicioso.extend_from_slice(&[7u8; 128]);
+        checar(
+            "descompressao recusa expansao alem do esperado",
+            descomprimir(&malicioso, 1, 1).is_err(),
+        );
+    }
+
     // Campos do Enki sinteticos com resposta conhecida.
     {
         let n = 64usize;

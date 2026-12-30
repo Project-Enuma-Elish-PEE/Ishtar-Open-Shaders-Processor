@@ -2346,7 +2346,14 @@ fn lz77_comprimir(dados: &[u8]) -> Vec<u8> {
     // de 4 GiB nao existe no pacote, o cabecalho e u32.
     const NENHUMA: u32 = u32::MAX;
     let mut tabela = vec![NENHUMA; 1 << HASH_BITS];
-    let mut anterior = vec![NENHUMA; dados.len()];
+    // Anel de ligacoes da janela: candidato util esta a no maximo
+    // 65535 bytes atras, entao 65536 posicoes bastam para qualquer
+    // textura. Antes eram 4 bytes auxiliares por byte filtrado, o
+    // maior custo de memoria do pacote em maquina pequena. A saida
+    // nao muda: posicao fora da janela ja era descartada e o anel
+    // so sobrescreve ligacao que acabou de sair dela.
+    const ANEL: usize = 65536;
+    let mut anterior = vec![NENHUMA; ANEL];
     let hash = |i: usize| -> usize {
         let v = (dados[i] as u32) << 16 | (dados[i + 1] as u32) << 8 | dados[i + 2] as u32;
         (v.wrapping_mul(0x9E3779B1) >> (32 - HASH_BITS)) as usize
@@ -2366,7 +2373,7 @@ fn lz77_comprimir(dados: &[u8]) -> Vec<u8> {
     while i + 3 <= dados.len() {
         let h = hash(i);
         let mut cand = tabela[h];
-        anterior[i] = cand;
+        anterior[i % ANEL] = cand;
         tabela[h] = i as u32;
         let mut melhor_len = 0usize;
         let mut melhor_off = 0usize;
@@ -2385,7 +2392,7 @@ fn lz77_comprimir(dados: &[u8]) -> Vec<u8> {
                     break;
                 }
             }
-            cand = anterior[pos];
+            cand = anterior[pos % ANEL];
             tentativas += 1;
         }
         if melhor_len >= 4 {
@@ -2396,7 +2403,7 @@ fn lz77_comprimir(dados: &[u8]) -> Vec<u8> {
             i += 1;
             while i < fim && i + 3 <= dados.len() {
                 let h = hash(i);
-                anterior[i] = tabela[h];
+                anterior[i % ANEL] = tabela[h];
                 tabela[h] = i as u32;
                 i += 1;
             }
@@ -2421,6 +2428,9 @@ fn lz77_descomprimir(dados: &[u8], esperado: usize) -> Result<Vec<u8>, String> {
             if i + n > dados.len() {
                 return Err("literal truncado".to_string());
             }
+            if n > esperado.saturating_sub(out.len()) {
+                return Err("expansao alem do tamanho esperado".to_string());
+            }
             out.extend_from_slice(&dados[i..i + n]);
             i += n;
         } else {
@@ -2432,6 +2442,9 @@ fn lz77_descomprimir(dados: &[u8], esperado: usize) -> Result<Vec<u8>, String> {
             i += 2;
             if off == 0 || off > out.len() {
                 return Err("deslocamento invalido".to_string());
+            }
+            if n > esperado.saturating_sub(out.len()) {
+                return Err("expansao alem do tamanho esperado".to_string());
             }
             let ini = out.len() - off;
             for k in 0..n {
