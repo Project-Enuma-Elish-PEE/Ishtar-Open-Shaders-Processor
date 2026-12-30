@@ -359,10 +359,10 @@ public final class IshtarPreview extends JFrame {
 
         JSplitPane lower = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tabs, consolePanel());
         lower.setResizeWeight(0.62);
-        lower.setDividerLocation(430);
+        lower.setResizeWeight(0.72);
         JSplitPane main = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, settingsScroll(), lower);
         main.setResizeWeight(0.30);
-        main.setDividerLocation(430);
+        main.setDividerLocation(470);
 
         setLayout(new BorderLayout());
         add(toolbar(), BorderLayout.NORTH);
@@ -448,6 +448,7 @@ public final class IshtarPreview extends JFrame {
     // ================================================================ barras
     private JToolBar toolbar() {
         gerar.addActionListener(e -> gerarAtual());
+        gerar.setMnemonic(java.awt.event.KeyEvent.VK_G);
         gerar.setToolTipText("Gerar a textura com os parâmetros atuais e mostrar o preview");
         amostras.addActionListener(e -> startEngine(
             List.of(binary.getText().trim(), "amostras", outPath().toString()), "amostras",
@@ -457,6 +458,7 @@ public final class IshtarPreview extends JFrame {
             List.of(binary.getText().trim(), "bench"), "bench", null));
         bench.setToolTipText("Medir os quatro geradores em 256, 512 e 1024");
         stop.addActionListener(e -> stopProcess());
+        stop.setMnemonic(java.awt.event.KeyEvent.VK_P);
         stop.setToolTipText("Encerrar o processo do gerador");
         JButton save = new JButton("Salvar config");
         save.addActionListener(e -> {
@@ -565,6 +567,9 @@ public final class IshtarPreview extends JFrame {
     private JScrollPane settingsScroll() {
         JPanel p = new JPanel(new GridBagLayout());
         p.setBorder(new EmptyBorder(8, 8, 8, 8));
+        tipoDesc.setPreferredSize(new Dimension(230, 28));
+        generoDesc.setPreferredSize(new Dimension(230, 28));
+        astronomiaDesc.setPreferredSize(new Dimension(230, 28));
         int y = 0;
         y = section(p, "Gerador", y);
         y = row(p, "Tipo", tipo, y);
@@ -583,9 +588,9 @@ public final class IshtarPreview extends JFrame {
         y = section(p, "Tempo atmosférico (nuvens candidatas)", y);
         y = row(p, "Preset de tempo", presetTempo, y);
         y = row(p, "Temperatura do ar (°C)", tempAr, y);
-        y = row(p, "Umidade baixa / média / alta", urBaixa, y);
-        y = row(p, "", urMedia, y);
-        y = row(p, "", urAlta, y);
+        y = row(p, "Umidade baixa", urBaixa, y);
+        y = row(p, "Umidade média", urMedia, y);
+        y = row(p, "Umidade alta", urAlta, y);
         y = row(p, "CAPE (J/kg)", cape, y);
         y = row(p, "Avançar tempo simulado (s)", dtSim, y);
         y = section(p, "Astronomia (efeméride de Kepler)", y);
@@ -614,9 +619,11 @@ public final class IshtarPreview extends JFrame {
         c.gridy = y;
         c.weighty = 1;
         p.add(Box.createVerticalGlue(), c);
+        p.setPreferredSize(new Dimension(430, p.getPreferredSize().height));
         JScrollPane sc = new JScrollPane(p);
         sc.setBorder(BorderFactory.createTitledBorder("Configurações"));
         sc.getVerticalScrollBar().setUnitIncrement(18);
+        sc.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         return sc;
     }
 
@@ -632,6 +639,8 @@ public final class IshtarPreview extends JFrame {
 
     private JPanel sizeRow() {
         JPanel p = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        width.setPreferredSize(new Dimension(105, 26));
+        height.setPreferredSize(new Dimension(105, 26));
         p.add(width);
         p.add(new JLabel("x"));
         p.add(height);
@@ -960,6 +969,7 @@ public final class IshtarPreview extends JFrame {
         animar.setEnabled(agua || ceu);
         genero.setEnabled(ceu);
         generoDesc.setEnabled(ceu);
+        for (JComponent c : new JComponent[]{presetTempo,tempAr,urBaixa,urMedia,urAlta,cape,dtSim,nSois,nLuas,ganhoGalaxia,ganhoNebulosa,ganhoEstrelas,ganhoLuar,exposicao,corForte}) c.setEnabled(ceu);
         boolean astro = ceu
             && !"nenhuma".equals(String.valueOf(presetAstronomia.getSelectedItem()));
         presetAstronomia.setEnabled(ceu);
@@ -969,7 +979,7 @@ public final class IshtarPreview extends JFrame {
         astroFase.setEnabled(astro && astroSobrescrever.isSelected());
         solElev.setEnabled(sol && !astro);
         solAzim.setEnabled(sol && !astro);
-        astronomiaDesc.setText(switch (
+        astronomiaDesc.setText("<html>" + switch (
                 String.valueOf(presetAstronomia.getSelectedItem())) {
             case "noite-limpa" -> "estrelas, galáxia fraca e lua";
             case "dois-sois" -> "par apertado em órbita de Kepler";
@@ -977,17 +987,17 @@ public final class IshtarPreview extends JFrame {
             case "galaxia" -> "faixa, nebulosas e estrelas fortes";
             case "por-do-sol-lua" -> "sol no horizonte e lua subindo";
             default -> "um sol pela elevação e azimute";
-        });
+        } + "</html>");
         astronomiaDesc.setForeground(Color.GRAY);
-        tipoDesc.setText(switch (t) {
+        tipoDesc.setText("<html>" + switch (t) {
             case "ceu" -> "atmosfera esférica, ozônio, nuvem volumétrica";
             case "agua" -> "ondas com dispersão, Fresnel, especular GGX";
             case "iluminacao" -> "tipo com BRDF difusa de Lambert";
             default -> "classificação procedural de bioma";
-        });
+        } + "</html>");
         tipoDesc.setForeground(Color.GRAY);
         String g = String.valueOf(genero.getSelectedItem());
-        generoDesc.setText(switch (g) {
+        generoDesc.setText("<html>" + switch (g) {
             case "sem-nuvem" -> "só a atmosfera, sem nuvem";
             case "cirrus" -> "8 a 9 km, fino e fibroso";
             case "cirrocumulus" -> "7 a 7,3 km, grãos altos";
@@ -999,7 +1009,7 @@ public final class IshtarPreview extends JFrame {
             case "stratus" -> "0,3 a 0,7 km, nevoeiro em camada";
             case "cumulonimbus" -> "1 a 12 km, torre de tempestade";
             default -> "1 a 2,5 km, nuvens de bom tempo";
-        });
+        } + "</html>");
         generoDesc.setForeground(Color.GRAY);
     }
 
@@ -1392,8 +1402,12 @@ public final class IshtarPreview extends JFrame {
     private static JSpinner spin(Number valor, Comparable<?> min, Comparable<?> max, Number passo, String formato) {
         JSpinner sp = new JSpinner(new SpinnerNumberModel(valor, min, max, passo));
         sp.setEditor(new JSpinner.NumberEditor(sp, formato));
-        ((JSpinner.DefaultEditor) sp.getEditor()).getTextField()
-            .setFocusLostBehavior(JFormattedTextField.COMMIT_OR_REVERT);
+        JFormattedTextField tf = ((JSpinner.DefaultEditor) sp.getEditor()).getTextField();
+        tf.setFocusLostBehavior(JFormattedTextField.COMMIT_OR_REVERT);
+        tf.setColumns(7);
+        sp.setPreferredSize(new Dimension(120, 26));
+        tf.setHorizontalAlignment(JTextField.RIGHT);
+        tf.setValue(valor);
         return sp;
     }
 
@@ -1519,6 +1533,31 @@ public final class IshtarPreview extends JFrame {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length >= 2 && args[0].equals("--interface-png")) {
+            int w = args.length >= 4 ? Integer.parseInt(args[2]) : 1280;
+            int h = args.length >= 4 ? Integer.parseInt(args[3]) : 840;
+            try { UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName()); } catch (Exception ignored) {}
+            SwingUtilities.invokeAndWait(() -> {
+                IshtarPreview f = new IshtarPreview(
+                    Path.of("../target/release/ishtar"), Path.of("amostras"));
+                f.setSize(w, h);
+                f.setVisible(true);
+                f.validate();
+                f.getContentPane().doLayout();
+                try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = img.createGraphics();
+                f.getContentPane().paintAll(g);
+                g.dispose();
+                try {
+                    ImageIO.write(img, "png", Path.of(args[1]).toFile());
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+                f.dispose();
+            });
+            System.exit(0);
+        }
         boolean headless = GraphicsEnvironment.isHeadless();
         Path binario = Path.of("../target/release/ishtar");
         Path saida = null;
